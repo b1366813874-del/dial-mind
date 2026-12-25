@@ -3,6 +3,8 @@ import UIKit
 import DialMindCore
 
 struct IOSChatView: View {
+    var focusComposerNonce: Int = 0
+
     @Environment(AppState.self) private var appState
     @Environment(SpeechSpeaker.self) private var speaker
 
@@ -10,6 +12,7 @@ struct IOSChatView: View {
     @State private var showHistory = false
     @State private var isAutoScrollEnabled = true
     @State private var lastScrollOffset: CGFloat = 0
+    @State private var lastHandledFocusNonce = 0
     @FocusState private var isComposerFocused: Bool
 
     var body: some View {
@@ -106,6 +109,12 @@ struct IOSChatView: View {
                                     proxy.scrollTo("bottom", anchor: .bottom)
                                 }
                             }
+                            .onAppear {
+                                consumeFocusIfNeeded(proxy: proxy)
+                            }
+                            .onChange(of: focusComposerNonce) {
+                                consumeFocusIfNeeded(proxy: proxy)
+                            }
 
                             if !isAutoScrollEnabled && !appState.currentMessages.isEmpty {
                                 Button {
@@ -159,6 +168,15 @@ struct IOSChatView: View {
                 IOSSessionHistorySheet()
             }
         }
+    }
+
+    private func consumeFocusIfNeeded(proxy: ScrollViewProxy) {
+        guard focusComposerNonce != lastHandledFocusNonce else { return }
+        lastHandledFocusNonce = focusComposerNonce
+        isAutoScrollEnabled = true
+        lastScrollOffset = 0
+        proxy.scrollTo("bottom", anchor: .bottom)
+        isComposerFocused = true
     }
 
     private var configWarningBanner: some View {

@@ -30,7 +30,10 @@
 - **多协议与自定义端点**：同时内置 **OpenAI 兼容协议** 与 **Google Gemini 原生协议**；支持局域网 Ollama / LM Studio（自动放行本地地址无 API Key 请求）。
 - **iPhone 轻松配置，手表自动同步**：iPhone 端支持 `SecureField` 粘贴 Key、一键模板、模型快捷切换、实时连通性延迟测试（ms）；通过 `WatchConnectivity` 同时走 `updateApplicationContext` + `sendMessage` 即时同步至手表。
 - **手表端独立可用**：配置 `WKRunsIndependentlyOfCompanionApp = true`；即使未带手机，手表也可通过 Wi-Fi / 蜂窝网络直连 API，并提供手表端独立手动添加配置入口。
-- **腕上交互优化**：原生 `TextFieldLink` 语音听写/手写/iPhone 联动输入、触觉反馈（`WKInterfaceDevice`）、快捷提示词开场白、可开关的自动语音朗读（`zh-CN` / `en-US` 自动识别）。
+- **腕上交互优化**：原生 `TextFieldLink` 语音听写/手写/iPhone 联动输入、触觉反馈（`WKInterfaceDevice`）、快捷提示词开场白。
+- **按句流式语音朗读（低延迟 TTS）**：开启自动朗读后，通过 `SentenceStreamSplitter` 在流式回复期间实时断句、清洗 Markdown，并由 `AVSpeechSynthesizer` 队列连续播报（`zh-CN` / `en-US` 自动识别，播完自动释放音频会话恢复后台音乐）。
+- **watchOS 表盘复杂功能（WidgetKit）与 Deep Link**：新增零 App Groups 的静态 `DialMindWatchWidget` 扩展（支持圆形、边角、矩形、单行 4 种常用表盘尺寸），轻点表盘组件通过 `dialmind://ask` 一键回到对话并高亮语音提问按钮。
+- **Siri、快捷指令与操作按钮（AppIntents）**：内置 `AskDialMindIntent`（直接由 Siri/快捷指令读取当前 API 配置并语音播报/返回回答）和 `OpenDialMindIntent`（一键打开并开启新对话，适合绑定 Apple Watch Ultra 操作按钮）。
 - **本地钥匙串安全存储**：API Key 仅保存在设备 `Keychain`（`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`），非敏感元数据与会话记录保存于沙盒 JSON。
 
 ---
@@ -43,6 +46,7 @@ flowchart LR
         M["Models & Templates"]
         E["EndpointBuilder"]
         S["SSEParser & Decoder"]
+        SP["SentenceStreamSplitter"]
         C["SyncCodec & Helper"]
     end
 
@@ -50,17 +54,20 @@ flowchart LR
         K["KeychainStore"]
         A["APIClient (URLSession)"]
         W["WatchSyncManager"]
-        T["SpeechSpeaker (TTS)"]
+        T["SpeechSpeaker (Queued TTS)"]
+        I["DialMindIntents & Bridge"]
         ST["AppState (@Observable)"]
     end
 
     IOS["DialMind (iOS 配套端)<br/>粘贴 Key · 测试延迟 · 编辑预设"]
     WATCH["DialMindWatch (watchOS 独立端)<br/>语音提问 · 流式回复 · 朗读 · 触觉"]
+    WIDGET["DialMindWatchWidget (WidgetKit)<br/>4 种表盘复杂功能 · dialmind://ask"]
     API["OpenAI / DeepSeek / Gemini / Ollama"]
 
     Core --> Shared
     Shared --> IOS
     Shared --> WATCH
+    WIDGET -. "dialmind://ask" .-> WATCH
     IOS <-- "WatchConnectivity" --> WATCH
     IOS --> API
     WATCH --> API
@@ -89,7 +96,7 @@ flowchart LR
 
 - macOS 电脑 + **Xcode 16+**（iOS 17+ / watchOS 10+ SDK）
 - **XcodeGen**（用于从 `project.yml` 一键生成 `.xcodeproj`，避免 `.pbxproj` 冲突）
-- **免费个人 Apple ID** 即可签名安装到自己的 iPhone 和 Apple Watch（免费签名有效期 7 天，到期重新点一次 Run 即可）
+- **免费个人 Apple ID** 即可签名安装到自己的 iPhone 和 Apple Watch（项目不依赖 App Groups 等付费受限 Entitlements；免费签名有效期 7 天，到期重新点一次 Run 即可）
 
 ### 操作步骤
 
@@ -106,14 +113,22 @@ brew install xcodegen
 open DialMind.xcodeproj
 ```
 
-4. 在 Xcode 中打开左侧工程根节点 **DialMind** → 分别选中 **`DialMind`** 与 **`DialMindWatch`** 两个 Target：
+4. 在 Xcode 中打开左侧工程根节点 **DialMind** → 分别选中 **`DialMind`**、**`DialMindWatch`** 与 **`DialMindWatchWidget`** 三个 Target：
    - 进入 **Signing & Capabilities**
    - 勾选 **Automatically manage signing**，选择你的 **Team**（个人 Apple ID）
-   - 若提示 Bundle Identifier 已被占用，将 **Build Settings** 中的 `APP_ID_PREFIX` 改为你自己的唯一前缀（例如 `com.yourname.dialmind`），两个 Target 的 Bundle ID 会自动联动更新
+   - 若提示 Bundle Identifier 已被占用，将 **Build Settings** 中的 `APP_ID_PREFIX` 改为你自己的唯一前缀（例如 `com.yourname.dialmind`），三个 Target 的 Bundle ID 会自动联动更新
 5. 连接 iPhone 并配对好 Apple Watch：
-   - 顶部目标设备选择你的 **iPhone**，点击 **Run (⌘R)** 安装配套端（会自动把 `DialMindWatch` 一并嵌入安装到手表）
+   - 顶部目标设备选择你的 **iPhone**，点击 **Run (⌘R)** 安装配套端（会自动把 `DialMindWatch` 及其 `DialMindWatchWidget` 一并嵌入安装到手表）
    - 若手表未自动出现图标，打开 iPhone 上的 **Watch** App → 下滑找到 **DialMind** 点击「安装」
 6. 在 iPhone 上打开 **DialMind** → 切换到「**API 配置**」→ 填入 API Key → 点击「**测试 API 连接**」→ 点击「**保存并同步**」，手表即可立即使用！
+
+### 表盘复杂功能与操作按钮配置
+
+- **添加表盘复杂功能**：长按 Apple Watch 表盘 → 点击「编辑」→ 滑到复杂功能页 → 点击任意圆形/边角/矩形/顶部单行槽位 → 搜索并选择 **「腕智 · 语音提问」**。轻点即可一键跳转回聊天并高亮语音提问按钮。
+- **绑定 Apple Watch Ultra 操作按钮 / Siri**：
+  - 安装后系统「快捷指令」App 会自动出现 **「问一下腕智」** 与 **「打开腕智」**。
+  - 在手表 **设置 → 操作按钮 → 操作** 中选择 **快捷指令 → 打开腕智**，即可按下实体键一键开聊。
+  - 对 Siri 说“**问一下 DialMind**”、“**用 DialMind 提问**”或“**打开 DialMind**”也可直接唤起。
 
 ### 运行核心单元测试（支持 Linux / macOS）
 
@@ -127,14 +142,15 @@ swift test --package-path Packages/DialMindCore
 
 ```text
 dial-mind/
-├── project.yml                      # XcodeGen 工程声明
+├── project.yml                      # XcodeGen 工程声明（含 DialMindWatchWidget 与 dialmind://）
 ├── scripts/generate_project.sh      # 一键生成 DialMind.xcodeproj
 ├── Packages/DialMindCore/           # 纯 Foundation 跨平台核心库 + 单元测试
-│   ├── Sources/DialMindCore/        # Models / EndpointBuilder / SSEParser / SyncCodec / ConversationStore
+│   ├── Sources/DialMindCore/        # Models / EndpointBuilder / SSEParser / SentenceStreamSplitter / SyncCodec
 │   └── Tests/DialMindCoreTests/     # XCTest 单元测试套件
-├── Shared/                          # iOS 与 watchOS 共享层（Keychain / APIClient / WatchSync / TTS / AppState）
+├── Shared/                          # iOS 与 watchOS 共享层（Keychain / APIClient / WatchSync / TTS / AppIntents / AppState）
 ├── DialMindIOS/                     # iPhone 配套端 SwiftUI 视图与图标资源
 ├── DialMindWatch/                   # Apple Watch 独立端 SwiftUI 视图与图标资源
+├── DialMindWatchWidget/             # watchOS WidgetKit 表盘复杂功能扩展（零 App Groups）
 └── .github/workflows/ci.yml         # Linux Swift 测试 + macOS iOS/watchOS Simulator 编译 CI
 ```
 

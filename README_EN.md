@@ -30,7 +30,10 @@
 - **OpenAI-compatible & Gemini native protocols**: works with OpenAI, DeepSeek, Google Gemini, SiliconFlow, OpenRouter, OneAPI/NewAPI, and local Ollama / LM Studio (local/LAN hosts automatically allow empty API keys).
 - **Effortless iPhone setup + automatic Watch sync**: Keychain-backed key storage, live latency testing, custom prompt presets, and dual `updateApplicationContext` + `sendMessage` sync.
 - **Standalone Apple Watch mode**: `WKRunsIndependentlyOfCompanionApp = true`, plus an on-watch manual configuration screen.
-- **Wrist-first UX**: native `TextFieldLink` dictation/scribble/iPhone continuity keyboard, `WKInterfaceDevice` haptics, starter prompt chips, and auto-language `AVSpeechSynthesizer` playback (`zh-CN` / `en-US`).
+- **Wrist-first UX**: native `TextFieldLink` dictation/scribble/iPhone continuity keyboard, `WKInterfaceDevice` haptics, and starter prompt chips.
+- **Sentence-by-sentence streaming TTS**: `SentenceStreamSplitter` splits streaming replies on natural CJK/English boundaries, strips Markdown, and queues utterances on `AVSpeechSynthesizer` (`zh-CN` / `en-US`) while cleanly deactivating `AVAudioSession` afterward.
+- **Watch face complications (WidgetKit) & deep links**: static zero-App-Group `DialMindWatchWidget` extension supporting circular, corner, rectangular, and inline slots; tapping any complication opens `dialmind://ask` and highlights the voice prompt button.
+- **AppIntents (Siri, Shortcuts & Action Button)**: `AskDialMindIntent` answers directly via Siri/Shortcuts without forcing the app open, and `OpenDialMindIntent` starts a fresh chat (ideal for the Apple Watch Ultra Action Button).
 
 ## Supported Providers
 
@@ -49,7 +52,7 @@
 
 - macOS with **Xcode 16+** (iOS 17+ & watchOS 10+ SDKs)
 - **XcodeGen** (`brew install xcodegen`)
-- A **free Apple ID** works for personal sideloading (7-day provisioning, re-run in Xcode to refresh)
+- A **free Apple ID** works for personal sideloading — no App Groups or paid entitlements are required (7-day provisioning, re-run in Xcode to refresh)
 
 ```bash
 git clone https://github.com/b1366813874-del/dial-mind.git
@@ -59,10 +62,15 @@ brew install xcodegen
 open DialMind.xcodeproj
 ```
 
-1. Select both **`DialMind`** and **`DialMindWatch`** targets in Xcode → **Signing & Capabilities** → enable **Automatically manage signing** and pick your **Team**.
-2. If the bundle identifier is taken, change `APP_ID_PREFIX` in **Build Settings** (e.g., `com.yourname.dialmind`) — both targets update automatically.
-3. Run the **`DialMind`** scheme on your paired iPhone (it embeds and installs `DialMindWatch` onto your Apple Watch).
+1. Select **`DialMind`**, **`DialMindWatch`**, and **`DialMindWatchWidget`** targets in Xcode → **Signing & Capabilities** → enable **Automatically manage signing** and pick your **Team**.
+2. If the bundle identifier is taken, change `APP_ID_PREFIX` in **Build Settings** (e.g., `com.yourname.dialmind`) — all three targets update automatically.
+3. Run the **`DialMind`** scheme on your paired iPhone (it embeds and installs `DialMindWatch` and `DialMindWatchWidget` onto your Apple Watch).
 4. Paste your API key under **API 配置**, run **测试 API 连接**, and tap **保存并同步**.
+
+### Watch Face Complications & Action Button
+
+- **Add a complication**: long-press your Apple Watch face → **Edit** → pick any circular, corner, rectangular, or inline slot → choose **DialMind (腕智 · 语音提问)**.
+- **Action Button / Siri**: Shortcuts automatically exposes **问一下腕智** and **打开腕智**. On Apple Watch Ultra, go to **Settings → Action Button → Action → Shortcut → 打开腕智** for one-press access.
 
 ### Run Unit Tests (`DialMindCore`)
 

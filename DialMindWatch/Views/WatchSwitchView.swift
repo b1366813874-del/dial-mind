@@ -107,16 +107,12 @@ struct WatchSwitchView: View {
 
             Section("独立配置") {
                 if let active = appState.activeProfile {
-                    NavigationLink {
-                        WatchManualSetupView(editingProfile: active)
-                    } label: {
+                    NavigationLink(value: WatchRoute.manualSetup(active.id)) {
                         Label("修改当前 API", systemImage: "pencil.circle")
                             .font(.caption)
                     }
                 }
-                NavigationLink {
-                    WatchManualSetupView()
-                } label: {
+                NavigationLink(value: WatchRoute.manualSetup(nil)) {
                     Label("添加新 API", systemImage: "plus.circle")
                         .font(.caption)
                 }

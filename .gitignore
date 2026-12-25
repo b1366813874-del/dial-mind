@@ -20,6 +20,7 @@ xcuserdata/
 # Generated Info.plist written by XcodeGen
 DialMindIOS/Info.plist
 DialMindWatch/Info.plist
+DialMindWatchWidget/Info.plist
 
 # Swift Package Manager
 .swiftpm/

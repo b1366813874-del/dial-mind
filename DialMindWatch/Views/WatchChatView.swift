@@ -3,11 +3,16 @@ import WatchKit
 import DialMindCore
 
 struct WatchChatView: View {
+    var askHighlightNonce: Int = 0
+
     @Environment(AppState.self) private var appState
     @Environment(SpeechSpeaker.self) private var speaker
 
     @State private var isAutoScrollEnabled = true
     @State private var lastScrollOffset: CGFloat = 0
+    @State private var isAskButtonHighlighted = false
+    @State private var highlightResetTask: Task<Void, Never>?
+    @State private var lastHandledHighlightNonce = 0
 
     var body: some View {
         GeometryReader { outer in
@@ -102,25 +107,61 @@ struct WatchChatView: View {
                         proxy.scrollTo("bottom", anchor: .bottom)
                     }
                 }
+                .onChange(of: appState.isStreaming) { _, streaming in
+                    if streaming {
+                        clearAskHighlight()
+                    }
+                }
+                .onAppear {
+                    consumeAskHighlightIfNeeded(proxy: proxy)
+                }
+                .onChange(of: askHighlightNonce) {
+                    consumeAskHighlightIfNeeded(proxy: proxy)
+                }
             }
         }
         .navigationTitle("腕智")
+        .onDisappear {
+            highlightResetTask?.cancel()
+            highlightResetTask = nil
+        }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                NavigationLink {
-                    WatchHistoryView()
-                } label: {
+                NavigationLink(value: WatchRoute.history) {
                     Image(systemName: "clock")
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                NavigationLink {
-                    WatchSwitchView()
-                } label: {
+                NavigationLink(value: WatchRoute.settings) {
                     Image(systemName: "slider.horizontal.3")
                 }
             }
         }
+    }
+
+    private func consumeAskHighlightIfNeeded(proxy: ScrollViewProxy) {
+        guard askHighlightNonce != lastHandledHighlightNonce else { return }
+        lastHandledHighlightNonce = askHighlightNonce
+        isAutoScrollEnabled = true
+        lastScrollOffset = 0
+        proxy.scrollTo("bottom", anchor: .bottom)
+        triggerAskHighlight()
+    }
+
+    private func triggerAskHighlight() {
+        highlightResetTask?.cancel()
+        isAskButtonHighlighted = true
+        highlightResetTask = Task {
+            try? await Task.sleep(for: .milliseconds(3500))
+            guard !Task.isCancelled else { return }
+            isAskButtonHighlighted = false
+        }
+    }
+
+    private func clearAskHighlight() {
+        highlightResetTask?.cancel()
+        highlightResetTask = nil
+        isAskButtonHighlighted = false
     }
 
     private func statusBannerCard(_ message: String) -> some View {
@@ -148,9 +189,7 @@ struct WatchChatView: View {
     }
 
     private var activeHeaderPill: some View {
-        NavigationLink {
-            WatchSwitchView()
-        } label: {
+        NavigationLink(value: WatchRoute.settings) {
             HStack(spacing: 4) {
                 Image(systemName: appState.activePreset?.systemIcon ?? "bolt.fill")
                     .font(.caption2)
@@ -228,10 +267,18 @@ struct WatchChatView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
             } else {
+                if isAskButtonHighlighted {
+                    Text("轻点下方按钮即可语音提问")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.tint)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .transition(.opacity)
+                }
                 TextFieldLink(prompt: Text("语音提问或输入内容")) {
                     Label("语音 / 提问", systemImage: "mic.fill")
                         .frame(maxWidth: .infinity)
                 } onSubmit: { text in
+                    clearAskHighlight()
                     WKInterfaceDevice.current().play(.click)
                     isAutoScrollEnabled = true
                     lastScrollOffset = 0
@@ -239,6 +286,13 @@ struct WatchChatView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.accentColor)
+                .overlay(
+                    Capsule()
+                        .stroke(Color.accentColor, lineWidth: isAskButtonHighlighted ? 2.5 : 0)
+                        .padding(-2)
+                )
+                .scaleEffect(isAskButtonHighlighted ? 1.03 : 1.0)
+                .animation(.easeInOut(duration: 0.25), value: isAskButtonHighlighted)
             }
 
             if !appState.currentMessages.isEmpty && !appState.isStreaming {

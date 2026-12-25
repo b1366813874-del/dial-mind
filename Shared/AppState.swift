@@ -105,6 +105,12 @@ final class AppState {
     var onReplyError: ((String) -> Void)?
 
     @ObservationIgnored
+    var onSpeakSentence: ((UUID, String) -> Void)?
+
+    @ObservationIgnored
+    var onStopSpeaking: (() -> Void)?
+
+    @ObservationIgnored
     private let apiClient = APIClient()
 
     @ObservationIgnored
@@ -313,6 +319,9 @@ final class AppState {
         }
         if let autoSpeakReplies {
             self.autoSpeakReplies = autoSpeakReplies
+            if !autoSpeakReplies {
+                onStopSpeaking?()
+            }
         }
         lastSyncUpdatedAt = nextSyncTimestamp()
         persist()
@@ -399,6 +408,7 @@ final class AppState {
             guard let self else { return }
             var accumulatedContent = ""
             var accumulatedReasoning = ""
+            var sentenceSplitter = SentenceStreamSplitter()
             var hasFlushedInitial = false
             var flushTask: Task<Void, Never>?
 
@@ -452,6 +462,11 @@ final class AppState {
                     if !delta.content.isEmpty {
                         accumulatedContent += delta.content
                         changed = true
+                        if self.autoSpeakReplies && self.activeStreamID == streamID {
+                            for sentence in sentenceSplitter.feed(delta.content) {
+                                self.onSpeakSentence?(assistantID, sentence)
+                            }
+                        }
                     }
                     if changed {
                         scheduleFlush()
@@ -476,6 +491,11 @@ final class AppState {
 
                 self.persist()
                 guard self.activeStreamID == streamID else { return }
+                if self.autoSpeakReplies {
+                    for sentence in sentenceSplitter.finish() {
+                        self.onSpeakSentence?(assistantID, sentence)
+                    }
+                }
                 self.activeStreamID = nil
                 self.streamTask = nil
                 self.isStreaming = false
@@ -508,6 +528,7 @@ final class AppState {
                 )
                 self.persist()
                 guard self.activeStreamID == streamID else { return }
+                self.onStopSpeaking?()
                 self.activeStreamID = nil
                 self.streamTask = nil
                 self.isStreaming = false
@@ -532,6 +553,7 @@ final class AppState {
         streamTask?.cancel()
         streamTask = nil
         isStreaming = false
+        onStopSpeaking?()
     }
 
     // MARK: - Connectivity Testing
@@ -686,7 +708,7 @@ final class AppState {
         sessions[sIdx].messages.removeAll { $0.id == messageID }
     }
 
-    private func stateFileURL() -> URL? {
+    nonisolated static func stateFileURL(createDirectory: Bool = true) -> URL? {
         guard let appSupport = FileManager.default.urls(
             for: .applicationSupportDirectory,
             in: .userDomainMask
@@ -694,17 +716,23 @@ final class AppState {
             return nil
         }
         let dir = appSupport.appendingPathComponent("DialMind", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if createDirectory {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
         return dir.appendingPathComponent("state.json")
     }
 
-    private func loadSnapshot() {
-        guard let url = stateFileURL(),
+    nonisolated static func loadPersistedSnapshot() -> AppSnapshot? {
+        guard let url = stateFileURL(createDirectory: false),
               let data = try? Data(contentsOf: url) else {
-            return
+            return nil
         }
         let decoder = SyncCodec.makeJSONDecoder()
-        guard let snapshot = try? decoder.decode(AppSnapshot.self, from: data) else {
+        return try? decoder.decode(AppSnapshot.self, from: data)
+    }
+
+    private func loadSnapshot() {
+        guard let snapshot = Self.loadPersistedSnapshot() else {
             return
         }
         self.profiles = snapshot.profiles
@@ -720,7 +748,7 @@ final class AppState {
     }
 
     private func persist() {
-        guard let url = stateFileURL() else { return }
+        guard let url = Self.stateFileURL(createDirectory: true) else { return }
         saveGeneration &+= 1
         let generation = saveGeneration
         let snapshot = AppSnapshot(

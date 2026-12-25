@@ -485,4 +485,103 @@ final class DialMindCoreTests: XCTestCase {
         XCTAssertEqual(ConversationHelper.generateTitle(from: "这是一段非常非常非常长而且需要截断的提问标题", maxLength: 8), "这是一段非常非常…")
         XCTAssertEqual(ConversationHelper.generateTitle(from: "   "), "新对话")
     }
+
+    // MARK: - SentenceStreamSplitter
+
+    func testSentenceStreamSplitterChineseAndEnglishPunctuation() {
+        var splitter = SentenceStreamSplitter()
+        let first = splitter.feed("你好世界！今天天气真不错。有什么需要帮忙的吗？请随时告诉我；")
+        XCTAssertEqual(first, [
+            "你好世界！",
+            "今天天气真不错。",
+            "有什么需要帮忙的吗？",
+            "请随时告诉我；"
+        ])
+
+        let second = splitter.feed("Hello there! How are you? Fine. ")
+        XCTAssertEqual(second, [
+            "Hello there!",
+            "How are you?",
+            "Fine."
+        ])
+
+        let third = splitter.feed("First line\nSecond line")
+        XCTAssertEqual(third, ["First line"])
+        XCTAssertEqual(splitter.finish(), ["Second line"])
+    }
+
+    func testSentenceStreamSplitterProtectsDecimalsVersionsAbbreviationsAndLists() {
+        var decimals = SentenceStreamSplitter()
+        XCTAssertEqual(decimals.feed("圆周率约是 3."), [])
+        XCTAssertEqual(decimals.feed("14159，"), [])
+        XCTAssertEqual(decimals.feed("版本 v1."), [])
+        XCTAssertEqual(decimals.feed("0.2 已发布。"), ["圆周率约是 3.14159，版本 v1.0.2 已发布。"])
+        XCTAssertEqual(decimals.finish(), [])
+
+        var abbrev = SentenceStreamSplitter()
+        XCTAssertEqual(
+            abbrev.feed("Dr. Smith said e.g. SwiftUI works well in the U.S. market. "),
+            ["Dr. Smith said e.g. SwiftUI works well in the U.S. market."]
+        )
+        XCTAssertEqual(abbrev.finish(), [])
+
+        var ellipsisAndURL = SentenceStreamSplitter()
+        XCTAssertEqual(
+            ellipsisAndURL.feed("Wait... really? Visit https://example.com/a?x=1 now."),
+            ["Wait... really?"]
+        )
+        XCTAssertEqual(ellipsisAndURL.finish(), ["Visit https://example.com/a?x=1 now."])
+
+        var numberedList = SentenceStreamSplitter()
+        XCTAssertEqual(numberedList.feed("1. 第一步\n2. 第二步"), ["1. 第一步"])
+        XCTAssertEqual(numberedList.finish(), ["2. 第二步"])
+    }
+
+    func testSentenceStreamSplitterMergesShortFragmentsAndFlushesOnNewlineOrFinish() {
+        var shortMerge = SentenceStreamSplitter()
+        XCTAssertEqual(shortMerge.feed("好。"), [])
+        XCTAssertEqual(shortMerge.feed("今天开始。"), ["好。今天开始。"])
+        XCTAssertEqual(shortMerge.feed("Hi!"), [])
+        XCTAssertEqual(shortMerge.feed("Ready?"), ["Hi! Ready?"])
+        XCTAssertEqual(shortMerge.finish(), [])
+
+        var heading = SentenceStreamSplitter()
+        XCTAssertEqual(heading.feed("# 标题\n正文内容"), ["标题"])
+        XCTAssertEqual(heading.finish(), ["正文内容"])
+
+        var trailingShort = SentenceStreamSplitter()
+        XCTAssertEqual(trailingShort.feed("嗯。"), [])
+        XCTAssertEqual(trailingShort.finish(), ["嗯。"])
+    }
+
+    func testSentenceStreamSplitterSanitizesMarkdownAndCrossChunkBoundaries() {
+        XCTAssertEqual(
+            SentenceStreamSplitter.sanitizeForSpeech("**粗体** __下划线__ `代码` [链接](https://example.com) *斜体* 2 * 3"),
+            "粗体 下划线 代码 链接 斜体 2 * 3"
+        )
+        XCTAssertEqual(SentenceStreamSplitter.sanitizeForSpeech("# 标题"), "标题")
+        XCTAssertEqual(SentenceStreamSplitter.sanitizeForSpeech("- 列表项"), "列表项")
+        XCTAssertEqual(SentenceStreamSplitter.sanitizeForSpeech("```swift"), "")
+
+        let sample = "```swift\nlet x = 1\n```\n- **你好**，这是 `3.14` 和 *重点*！\n# 总结\n查看 [文档](https://example.com/docs) 吧。"
+        var splitter = SentenceStreamSplitter()
+        var collected: [String] = []
+        var cursor = sample.startIndex
+        while cursor < sample.endIndex {
+            let next = sample.index(cursor, offsetBy: 2, limitedBy: sample.endIndex) ?? sample.endIndex
+            collected.append(contentsOf: splitter.feed(String(sample[cursor..<next])))
+            cursor = next
+        }
+        collected.append(contentsOf: splitter.finish())
+        XCTAssertEqual(collected, [
+            "let x = 1",
+            "你好，这是 3.14 和 重点！",
+            "总结",
+            "查看 文档 吧。"
+        ])
+
+        var singleAsterisk = SentenceStreamSplitter()
+        XCTAssertEqual(singleAsterisk.feed("你好世界。*重点*来了。"), ["你好世界。", "重点来了。"])
+        XCTAssertEqual(singleAsterisk.finish(), [])
+    }
 }

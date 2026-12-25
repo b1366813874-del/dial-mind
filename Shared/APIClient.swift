@@ -181,6 +181,40 @@ final class APIClient: Sendable {
         throw DialMindError.invalidResponse("模型返回了空内容")
     }
 
+    func sendChatOnce(
+        profile: APIProfile,
+        apiKey: String,
+        systemPrompt: String?,
+        messages: [ChatMessage],
+        timeoutInterval: TimeInterval = 20
+    ) async throws -> StreamDelta {
+        let spec = try EndpointBuilder.buildChatRequest(
+            profile: profile,
+            apiKey: apiKey,
+            systemPrompt: systemPrompt,
+            messages: messages,
+            streaming: false
+        )
+        var request = URLRequest(url: spec.url)
+        request.httpMethod = spec.method
+        request.httpBody = spec.body
+        request.timeoutInterval = timeoutInterval
+        for (key, value) in spec.headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw DialMindError.invalidResponse("非 HTTP 响应")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            let message = StreamChunkDecoder.extractErrorMessage(from: data, statusCode: http.statusCode)
+            throw DialMindError.httpError(statusCode: http.statusCode, message: message)
+        }
+
+        return try StreamChunkDecoder.decodeNonStreamingResponse(data, protocolKind: profile.protocolKind)
+    }
+
     private static func combine(_ first: String, _ second: String) -> String {
         if first.isEmpty { return second }
         if second.isEmpty { return first }

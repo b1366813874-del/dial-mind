@@ -41,6 +41,10 @@ targets:
         UILaunchScreen: {}
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        CFBundleURLTypes:
+          - CFBundleURLName: $(APP_ID_PREFIX)
+            CFBundleURLSchemes:
+              - dialmind
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         UISupportedInterfaceOrientations~ipad:
@@ -65,6 +69,9 @@ targets:
       - path: Shared
     dependencies:
       - package: DialMindCore
+      - target: DialMindWatchWidget
+        embed: true
+        codeSign: true
     info:
       path: DialMindWatch/Info.plist
       properties:
@@ -74,6 +81,10 @@ targets:
         WKRunsIndependentlyOfCompanionApp: true
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        CFBundleURLTypes:
+          - CFBundleURLName: $(APP_ID_PREFIX).watchkitapp
+            CFBundleURLSchemes:
+              - dialmind
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(APP_ID_PREFIX).watchkitapp
@@ -83,6 +94,29 @@ targets:
         TARGETED_DEVICE_FAMILY: "4"
         GENERATE_INFOPLIST_FILE: NO
         SKIP_INSTALL: YES
+
+  DialMindWatchWidget:
+    type: app-extension
+    platform: watchOS
+    sources:
+      - path: DialMindWatchWidget
+    info:
+      path: DialMindWatchWidget/Info.plist
+      properties:
+        CFBundleDisplayName: DialMind
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_ID_PREFIX).watchkitapp.widget
+        PRODUCT_NAME: DialMindWatchWidget
+        TARGETED_DEVICE_FAMILY: "4"
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
 
 schemes:
   DialMind:
