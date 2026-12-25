@@ -307,7 +307,7 @@ final class DialMindCoreTests: XCTestCase {
         let trimmed = ConversationHelper.trimContext(messages: messages, maxTurns: 2)
         XCTAssertEqual(trimmed.map(\.content), ["Q5", "A5", "Q6", "A6"])
 
-        let charLimited = ConversationHelper.trimContext(
+        let charLimitedTwo = ConversationHelper.trimContext(
             messages: [
                 ChatMessage(role: .user, content: String(repeating: "a", count: 50)),
                 ChatMessage(role: .assistant, content: String(repeating: "b", count: 50)),
@@ -316,7 +316,18 @@ final class DialMindCoreTests: XCTestCase {
             maxTurns: 5,
             maxCharacters: 60
         )
-        XCTAssertEqual(charLimited.map(\.content), ["short"])
+        XCTAssertEqual(charLimitedTwo.map(\.content), [String(repeating: "b", count: 50), "short"])
+
+        let charLimitedOne = ConversationHelper.trimContext(
+            messages: [
+                ChatMessage(role: .user, content: String(repeating: "a", count: 50)),
+                ChatMessage(role: .assistant, content: String(repeating: "b", count: 50)),
+                ChatMessage(role: .user, content: "short")
+            ],
+            maxTurns: 5,
+            maxCharacters: 40
+        )
+        XCTAssertEqual(charLimitedOne.map(\.content), ["short"])
 
         XCTAssertEqual(ConversationHelper.generateTitle(from: "  你好\n  世界  "), "你好 世界")
         XCTAssertEqual(ConversationHelper.generateTitle(from: "这是一段非常非常非常长而且需要截断的提问标题", maxLength: 8), "这是一段非常非常…")
