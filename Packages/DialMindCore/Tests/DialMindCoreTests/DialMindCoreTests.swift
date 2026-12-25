@@ -263,8 +263,8 @@ final class DialMindCoreTests: XCTestCase {
     func testSyncEnvelopeRoundTripAndConflictResolution() throws {
         let profile = APIProfile(name: "DeepSeek", protocolKind: .openAICompatible, baseURL: "https://api.deepseek.com", model: "deepseek-chat")
         let preset = AssistantPreset.defaultPresets()[0]
-        let t1 = Date(timeIntervalSince1970: 1_700_000_000)
-        let t2 = Date(timeIntervalSince1970: 1_700_000_100)
+        let t1 = Date(timeIntervalSince1970: 1_700_000_000.123)
+        let t2 = Date(timeIntervalSince1970: 1_700_000_000.456)
 
         let envelope = SyncEnvelope(
             updatedAt: t2,
@@ -276,22 +276,153 @@ final class DialMindCoreTests: XCTestCase {
             autoSpeakReplies: true
         )
         let encoded = try SyncCodec.encode(envelope)
+        let jsonText = try XCTUnwrap(String(data: encoded, encoding: .utf8))
+        XCTAssertTrue(jsonText.contains(".456Z"), "Expected millisecond precision in ISO-8601 timestamp, got: \(jsonText)")
+
         let decoded = try SyncCodec.decode(encoded)
-        XCTAssertEqual(decoded, envelope)
+        XCTAssertEqual(decoded.updatedAt.timeIntervalSince1970, t2.timeIntervalSince1970, accuracy: 0.001)
+        XCTAssertEqual(decoded.profiles, envelope.profiles)
+        XCTAssertEqual(decoded.presets, envelope.presets)
 
         XCTAssertTrue(SyncCodec.shouldApply(incoming: decoded, currentUpdatedAt: nil))
         XCTAssertTrue(SyncCodec.shouldApply(incoming: decoded, currentUpdatedAt: t1))
-        XCTAssertTrue(SyncCodec.shouldApply(incoming: decoded, currentUpdatedAt: t2))
-        XCTAssertFalse(SyncCodec.shouldApply(incoming: decoded, currentUpdatedAt: t2.addingTimeInterval(1)))
+        XCTAssertFalse(SyncCodec.shouldApply(incoming: decoded, currentUpdatedAt: decoded.updatedAt))
+        XCTAssertFalse(SyncCodec.shouldApply(incoming: decoded, currentUpdatedAt: t2.addingTimeInterval(0.001)))
     }
 
-    func testSyncCodecRejectsFutureSchemaVersionAndRedactsKeys() {
-        let json = Data(#"{"schemaVersion":99,"updatedAt":"2026-01-01T00:00:00Z","profiles":[],"presets":[],"maxContextTurns":4,"autoSpeakReplies":false}"#.utf8)
-        XCTAssertThrowsError(try SyncCodec.decode(json))
+    func testSyncCodecDecodesLegacyWholeSecondTimestampAndRedactsKeys() throws {
+        let legacyJSON = Data(#"{"schemaVersion":1,"updatedAt":"2026-01-01T00:00:00Z","profiles":[],"presets":[],"maxContextTurns":4,"autoSpeakReplies":false}"#.utf8)
+        let decoded = try SyncCodec.decode(legacyJSON)
+        XCTAssertEqual(decoded.maxContextTurns, 4)
+
+        let futureJSON = Data(#"{"schemaVersion":99,"updatedAt":"2026-01-01T00:00:00Z","profiles":[],"presets":[],"maxContextTurns":4,"autoSpeakReplies":false}"#.utf8)
+        XCTAssertThrowsError(try SyncCodec.decode(futureJSON))
 
         XCTAssertEqual(SyncCodec.redactedKey(""), "未设置")
         XCTAssertEqual(SyncCodec.redactedKey("123456"), "••••••")
         XCTAssertEqual(SyncCodec.redactedKey("sk-1234567890abcd"), "sk-1••••abcd")
+    }
+
+    // MARK: - Reasoning Models & Gemini Role Rules
+
+    func testOpenAIReasoningModelUsesMaxCompletionTokensWithoutTemperature() throws {
+        for model in ["o1", "o3-mini", "openai/o4-mini"] {
+            let profile = APIProfile(
+                name: "Reasoning",
+                protocolKind: .openAICompatible,
+                baseURL: "https://api.openai.com/v1",
+                model: model,
+                temperature: 0.7,
+                maxTokens: 1024
+            )
+            let spec = try EndpointBuilder.buildChatRequest(
+                profile: profile,
+                apiKey: "sk-test",
+                systemPrompt: "Be concise",
+                messages: [ChatMessage(role: .user, content: "Hello")]
+            )
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: spec.body) as? [String: Any])
+            XCTAssertEqual(json["max_completion_tokens"] as? Int, 1024, "Expected max_completion_tokens for \(model)")
+            XCTAssertNil(json["max_tokens"], "Did not expect max_tokens for \(model)")
+            XCTAssertNil(json["temperature"], "Did not expect temperature for \(model)")
+        }
+    }
+
+    func testConnectionTestBudgetForReasoningModels() throws {
+        let o3 = APIProfile(name: "O3", protocolKind: .openAICompatible, baseURL: "https://api.openai.com/v1", model: "o3-mini")
+        let o3Spec = try EndpointBuilder.buildConnectionTestRequest(profile: o3, apiKey: "sk-test")
+        let o3JSON = try XCTUnwrap(JSONSerialization.jsonObject(with: o3Spec.body) as? [String: Any])
+        XCTAssertEqual(o3JSON["max_completion_tokens"] as? Int, 128)
+        XCTAssertNil(o3JSON["temperature"])
+
+        let r1 = APIProfile(name: "R1", protocolKind: .openAICompatible, baseURL: "https://api.deepseek.com", model: "deepseek-reasoner")
+        let r1Spec = try EndpointBuilder.buildConnectionTestRequest(profile: r1, apiKey: "sk-test")
+        let r1JSON = try XCTUnwrap(JSONSerialization.jsonObject(with: r1Spec.body) as? [String: Any])
+        XCTAssertEqual(r1JSON["max_tokens"] as? Int, 128)
+        XCTAssertNil(r1JSON["temperature"])
+
+        let gem = APIProfile(name: "Gemini", protocolKind: .geminiNative, baseURL: "https://generativelanguage.googleapis.com", model: "gemini-2.5-flash")
+        let gemSpec = try EndpointBuilder.buildConnectionTestRequest(profile: gem, apiKey: "AIza-test")
+        let gemJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: gemSpec.body) as? [String: Any])
+        let genConfig = try XCTUnwrap(gemJSON["generationConfig"] as? [String: Any])
+        XCTAssertEqual(genConfig["maxOutputTokens"] as? Int, 128)
+        XCTAssertNil(genConfig["temperature"])
+    }
+
+    func testGeminiThoughtPartsSeparatedFromContent() throws {
+        let payload = #"{"candidates":[{"content":{"parts":[{"text":"内部推理步骤","thought":true},{"text":"最终答案"}]},"finishReason":"STOP"}]}"#
+        let sseDelta = StreamChunkDecoder.decodeSSEPayload(payload, protocolKind: .geminiNative)
+        XCTAssertEqual(sseDelta?.reasoning, "内部推理步骤")
+        XCTAssertEqual(sseDelta?.content, "最终答案")
+        XCTAssertEqual(sseDelta?.isDone, true)
+
+        let full = try StreamChunkDecoder.decodeNonStreamingResponse(Data(payload.utf8), protocolKind: .geminiNative)
+        XCTAssertEqual(full.reasoning, "内部推理步骤")
+        XCTAssertEqual(full.content, "最终答案")
+    }
+
+    func testOpenAIThinkTagSplittingNonStreamingInlineSSEAndCrossChunk() throws {
+        let body = Data(#"{"choices":[{"message":{"content":"<think>先分析一下</think>\n\n最终回答"}}]}"#.utf8)
+        let full = try StreamChunkDecoder.decodeNonStreamingResponse(body, protocolKind: .openAICompatible)
+        XCTAssertEqual(full.reasoning, "先分析一下")
+        XCTAssertEqual(full.content, "最终回答")
+
+        let inlineSSE = #"{"choices":[{"delta":{"content":"<THINK>单块思考</THINK>\n正文"}}]}"#
+        let inlineDelta = StreamChunkDecoder.decodeSSEPayload(inlineSSE, protocolKind: .openAICompatible)
+        XCTAssertEqual(inlineDelta?.reasoning, "单块思考")
+        XCTAssertEqual(inlineDelta?.content, "正文")
+
+        var splitter = ThinkTagSplitter()
+        let chunks = ["<th", "ink>跨块", "推理内容</th", "ink>\n\n你好", "世界"]
+        var totalContent = ""
+        var totalReasoning = ""
+        for chunk in chunks {
+            let out = splitter.feed(chunk)
+            totalContent += out.content
+            totalReasoning += out.reasoning
+        }
+        let tail = splitter.finish()
+        totalContent += tail.content
+        totalReasoning += tail.reasoning
+        XCTAssertEqual(totalReasoning, "跨块推理内容")
+        XCTAssertEqual(totalContent, "你好世界")
+    }
+
+    func testGeminiMergesAdjacentRolesAndDropsLeadingAssistant() throws {
+        let profile = APIProfile(
+            name: "Gemini",
+            protocolKind: .geminiNative,
+            baseURL: "https://generativelanguage.googleapis.com",
+            model: "gemini-2.5-flash"
+        )
+        let spec = try EndpointBuilder.buildChatRequest(
+            profile: profile,
+            apiKey: "AIza-test",
+            systemPrompt: nil,
+            messages: [
+                ChatMessage(role: .assistant, content: "dangling"),
+                ChatMessage(role: .user, content: "u1"),
+                ChatMessage(role: .user, content: "u2"),
+                ChatMessage(role: .assistant, content: "m1"),
+                ChatMessage(role: .assistant, content: "m2"),
+                ChatMessage(role: .user, content: "u3")
+            ]
+        )
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: spec.body) as? [String: Any])
+        let contents = try XCTUnwrap(json["contents"] as? [[String: Any]])
+        XCTAssertEqual(contents.count, 3)
+        XCTAssertEqual(contents[0]["role"] as? String, "user")
+        XCTAssertEqual((contents[0]["parts"] as? [[String: String]])?.map { $0["text"] }, ["u1", "u2"])
+        XCTAssertEqual(contents[1]["role"] as? String, "model")
+        XCTAssertEqual((contents[1]["parts"] as? [[String: String]])?.map { $0["text"] }, ["m1", "m2"])
+        XCTAssertEqual(contents[2]["role"] as? String, "user")
+    }
+
+    func testSSEParserFeedLineDirect() {
+        var parser = SSEParser()
+        XCTAssertNil(parser.feedLine(Data(": ping\r".utf8)))
+        XCTAssertNil(parser.feedLine(Data("data: {\"ok\":true}\r".utf8)))
+        XCTAssertEqual(parser.feedLine(Data()), "{\"ok\":true}")
     }
 
     // MARK: - Conversation Helper
@@ -307,6 +438,7 @@ final class DialMindCoreTests: XCTestCase {
         let trimmed = ConversationHelper.trimContext(messages: messages, maxTurns: 2)
         XCTAssertEqual(trimmed.map(\.content), ["Q5", "A5", "Q6", "A6"])
 
+        // When character budget leaves a leading assistant message, it must be dropped.
         let charLimitedTwo = ConversationHelper.trimContext(
             messages: [
                 ChatMessage(role: .user, content: String(repeating: "a", count: 50)),
@@ -316,7 +448,7 @@ final class DialMindCoreTests: XCTestCase {
             maxTurns: 5,
             maxCharacters: 60
         )
-        XCTAssertEqual(charLimitedTwo.map(\.content), [String(repeating: "b", count: 50), "short"])
+        XCTAssertEqual(charLimitedTwo.map(\.content), ["short"])
 
         let charLimitedOne = ConversationHelper.trimContext(
             messages: [

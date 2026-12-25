@@ -6,11 +6,17 @@ struct WatchChatView: View {
     @Environment(AppState.self) private var appState
     @Environment(SpeechSpeaker.self) private var speaker
 
+    @State private var isNearBottom = true
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
+                LazyVStack(alignment: .leading, spacing: 8) {
                     activeHeaderPill
+
+                    if let banner = appState.statusBanner {
+                        statusBannerCard(banner)
+                    }
 
                     if !appState.activeAPIKeyConfigured {
                         missingKeyCard
@@ -23,12 +29,9 @@ struct WatchChatView: View {
                             WatchMessageBubble(
                                 message: message,
                                 isStreaming: appState.isStreaming && message.id == appState.currentMessages.last?.id,
+                                isSpeaking: speaker.isSpeaking && speaker.speakingMessageID == message.id,
                                 onSpeak: {
-                                    if speaker.isSpeaking {
-                                        speaker.stop()
-                                    } else {
-                                        speaker.speak(message.content)
-                                    }
+                                    speaker.toggleSpeak(message.content, messageID: message.id)
                                 },
                                 onRetry: message.isError ? {
                                     appState.retryLastMessage()
@@ -40,17 +43,19 @@ struct WatchChatView: View {
 
                     actionControls
                         .id("bottom")
+                        .onAppear { isNearBottom = true }
+                        .onDisappear { isNearBottom = false }
                 }
                 .padding(.horizontal, 4)
                 .padding(.bottom, 12)
             }
             .onChange(of: appState.currentMessages.last?.content) {
-                withAnimation(.easeOut(duration: 0.15)) {
+                if isNearBottom {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
             .onChange(of: appState.currentMessages.count) {
-                withAnimation(.easeOut(duration: 0.15)) {
+                if isNearBottom {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
@@ -72,6 +77,30 @@ struct WatchChatView: View {
                 }
             }
         }
+    }
+
+    private func statusBannerCard(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.caption2)
+                .foregroundStyle(.tint)
+            Text(message)
+                .font(.caption2)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            Spacer(minLength: 0)
+            Button {
+                appState.dismissStatusBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(7)
+        .background(Color.accentColor.opacity(0.16))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     private var activeHeaderPill: some View {
@@ -127,6 +156,7 @@ struct WatchChatView: View {
                 ForEach(Array(starters), id: \.self) { prompt in
                     Button {
                         WKInterfaceDevice.current().play(.click)
+                        isNearBottom = true
                         appState.sendMessage(prompt)
                     } label: {
                         Text(prompt)
@@ -158,6 +188,7 @@ struct WatchChatView: View {
                         .frame(maxWidth: .infinity)
                 } onSubmit: { text in
                     WKInterfaceDevice.current().play(.click)
+                    isNearBottom = true
                     appState.sendMessage(text)
                 }
                 .buttonStyle(.borderedProminent)
@@ -176,14 +207,11 @@ struct WatchChatView: View {
                     .buttonStyle(.bordered)
 
                     if let lastAssistant = appState.currentMessages.last(where: { $0.role == .assistant && !$0.content.isEmpty }) {
+                        let isSpeakingLast = speaker.isSpeaking && speaker.speakingMessageID == lastAssistant.id
                         Button {
-                            if speaker.isSpeaking {
-                                speaker.stop()
-                            } else {
-                                speaker.speak(lastAssistant.content)
-                            }
+                            speaker.toggleSpeak(lastAssistant.content, messageID: lastAssistant.id)
                         } label: {
-                            Image(systemName: speaker.isSpeaking ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            Image(systemName: isSpeakingLast ? "speaker.slash.fill" : "speaker.wave.2.fill")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
@@ -198,6 +226,7 @@ struct WatchChatView: View {
 private struct WatchMessageBubble: View {
     let message: ChatMessage
     let isStreaming: Bool
+    let isSpeaking: Bool
     let onSpeak: () -> Void
     let onRetry: (() -> Void)?
 
@@ -244,8 +273,11 @@ private struct WatchMessageBubble: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
-                } else {
+                } else if message.isError {
                     Text(message.content)
+                        .font(.footnote)
+                } else {
+                    MarkdownText(text: message.content)
                         .font(.footnote)
                 }
             }
@@ -259,11 +291,11 @@ private struct WatchMessageBubble: View {
             if message.role == .assistant && !isStreaming && !message.content.isEmpty {
                 HStack(spacing: 10) {
                     Button(action: onSpeak) {
-                        Image(systemName: "speaker.wave.2")
+                        Image(systemName: isSpeaking ? "speaker.slash.fill" : "speaker.wave.2")
                             .font(.caption2)
                     }
                     .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(isSpeaking ? Color.accentColor : .secondary)
 
                     if let onRetry {
                         Button(action: onRetry) {

@@ -25,7 +25,11 @@ public enum ConversationHelper {
             selected.append(message)
             totalChars += length
         }
-        return selected.reversed()
+        var ordered: [ChatMessage] = selected.reversed()
+        while let first = ordered.first, first.role != .user {
+            ordered.removeFirst()
+        }
+        return ordered
     }
 
     /// Generates a concise single-line session title from the first user prompt.

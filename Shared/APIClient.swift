@@ -9,8 +9,16 @@ struct ConnectionTestResult: Sendable {
 final class APIClient: Sendable {
     private let session: URLSession
 
-    init(session: URLSession = .shared) {
-        self.session = session
+    init(session: URLSession? = nil) {
+        if let session {
+            self.session = session
+        } else {
+            let config = URLSessionConfiguration.default
+            config.waitsForConnectivity = true
+            config.timeoutIntervalForRequest = 60
+            config.timeoutIntervalForResource = 300
+            self.session = URLSession(configuration: config)
+        }
     }
 
     func streamChat(
@@ -58,39 +66,52 @@ final class APIClient: Sendable {
                         }
 
                         var parser = SSEParser()
+                        var thinkSplitter = ThinkTagSplitter()
                         var lineBuffer = Data()
-                        for try await byte in bytes {
-                            try Task.checkCancellation()
-                            lineBuffer.append(byte)
-                            if byte == 0x0A {
-                                let events = parser.feed(lineBuffer)
-                                lineBuffer.removeAll(keepingCapacity: true)
-                                for event in events {
-                                    if let delta = StreamChunkDecoder.decodeSSEPayload(
-                                        event,
-                                        protocolKind: profile.protocolKind
-                                    ) {
-                                        continuation.yield(delta)
-                                    }
-                                }
-                            }
-                        }
-                        if !lineBuffer.isEmpty {
-                            for event in parser.feed(lineBuffer) {
-                                if let delta = StreamChunkDecoder.decodeSSEPayload(
-                                    event,
-                                    protocolKind: profile.protocolKind
-                                ) {
-                                    continuation.yield(delta)
-                                }
-                            }
-                        }
-                        for event in parser.finish() {
-                            if let delta = StreamChunkDecoder.decodeSSEPayload(
+
+                        func emit(event: String) {
+                            guard let delta = StreamChunkDecoder.decodeSSEPayload(
                                 event,
                                 protocolKind: profile.protocolKind
-                            ) {
+                            ) else { return }
+
+                            if profile.protocolKind == .openAICompatible && !delta.content.isEmpty {
+                                let split = thinkSplitter.feed(delta.content)
+                                let combinedReasoning = Self.combine(delta.reasoning, split.reasoning)
+                                let emitted = StreamDelta(
+                                    content: split.content,
+                                    reasoning: combinedReasoning,
+                                    isDone: delta.isDone
+                                )
+                                if !emitted.isEmpty {
+                                    continuation.yield(emitted)
+                                }
+                            } else {
                                 continuation.yield(delta)
+                            }
+                        }
+
+                        for try await byte in bytes {
+                            try Task.checkCancellation()
+                            if byte == 0x0A {
+                                if let event = parser.feedLine(lineBuffer) {
+                                    emit(event: event)
+                                }
+                                lineBuffer.removeAll(keepingCapacity: true)
+                            } else {
+                                lineBuffer.append(byte)
+                            }
+                        }
+                        if !lineBuffer.isEmpty, let event = parser.feedLine(lineBuffer) {
+                            emit(event: event)
+                        }
+                        for event in parser.finish() {
+                            emit(event: event)
+                        }
+                        if profile.protocolKind == .openAICompatible {
+                            let tail = thinkSplitter.finish()
+                            if !tail.content.isEmpty || !tail.reasoning.isEmpty {
+                                continuation.yield(StreamDelta(content: tail.content, reasoning: tail.reasoning))
                             }
                         }
                     } else {
@@ -131,7 +152,7 @@ final class APIClient: Sendable {
         var request = URLRequest(url: spec.url)
         request.httpMethod = spec.method
         request.httpBody = spec.body
-        request.timeoutInterval = 20
+        request.timeoutInterval = 25
         for (key, value) in spec.headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
@@ -149,7 +170,20 @@ final class APIClient: Sendable {
         }
 
         let delta = try StreamChunkDecoder.decodeNonStreamingResponse(data, protocolKind: profile.protocolKind)
-        let preview = delta.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        return ConnectionTestResult(latencyMs: latencyMs, preview: preview.isEmpty ? "OK" : preview)
+        let contentPreview = delta.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reasoningPreview = delta.reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !contentPreview.isEmpty {
+            return ConnectionTestResult(latencyMs: latencyMs, preview: contentPreview)
+        }
+        if !reasoningPreview.isEmpty {
+            return ConnectionTestResult(latencyMs: latencyMs, preview: "（思考响应正常）")
+        }
+        throw DialMindError.invalidResponse("模型返回了空内容")
+    }
+
+    private static func combine(_ first: String, _ second: String) -> String {
+        if first.isEmpty { return second }
+        if second.isEmpty { return first }
+        return first + second
     }
 }

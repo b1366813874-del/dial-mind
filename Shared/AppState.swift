@@ -14,6 +14,15 @@ struct AppSnapshot: Codable, Sendable {
     var lastSyncUpdatedAt: Date?
 }
 
+private actor SnapshotPersistence {
+    func save(_ snapshot: AppSnapshot, to url: URL) {
+        let encoder = SyncCodec.makeJSONEncoder()
+        if let data = try? encoder.encode(snapshot) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -30,8 +39,10 @@ final class AppState {
     var isStreaming: Bool = false
     var statusBanner: String?
 
+    private var apiKeyCache: [UUID: String] = [:]
+
     @ObservationIgnored
-    var onReplyCompleted: ((String) -> Void)?
+    var onReplyCompleted: ((UUID, String) -> Void)?
 
     @ObservationIgnored
     var onReplyError: ((String) -> Void)?
@@ -40,7 +51,13 @@ final class AppState {
     private let apiClient = APIClient()
 
     @ObservationIgnored
+    private let persistence = SnapshotPersistence()
+
+    @ObservationIgnored
     private var streamTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var bannerDismissTask: Task<Void, Never>?
 
     @ObservationIgnored
     private weak var syncManager: WatchSyncManager?
@@ -48,13 +65,35 @@ final class AppState {
     init() {
         loadSnapshot()
         ensureDefaults()
+        preloadAPIKeys()
     }
 
     func attachSyncManager(_ manager: WatchSyncManager) {
         self.syncManager = manager
-        manager.onReceiveEnvelope = { [weak self] envelope in
+        manager.setReceiveHandler { [weak self] envelope in
             self?.applyIncomingSync(envelope)
         }
+    }
+
+    // MARK: - Status Banner
+
+    func showStatusBanner(_ message: String, autoDismissSeconds: Double = 3.5) {
+        bannerDismissTask?.cancel()
+        statusBanner = message
+        if autoDismissSeconds > 0 {
+            let delayMs = Int(autoDismissSeconds * 1000)
+            bannerDismissTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled else { return }
+                self?.statusBanner = nil
+            }
+        }
+    }
+
+    func dismissStatusBanner() {
+        bannerDismissTask?.cancel()
+        bannerDismissTask = nil
+        statusBanner = nil
     }
 
     // MARK: - Computed Properties
@@ -88,10 +127,31 @@ final class AppState {
         return false
     }
 
-    // MARK: - Keychain Access
+    // MARK: - Keychain Cache Access
 
     func apiKey(for profileID: UUID) -> String {
-        KeychainStore.load(for: profileID)
+        if let cached = apiKeyCache[profileID] {
+            return cached
+        }
+        let loaded = KeychainStore.load(for: profileID)
+        apiKeyCache[profileID] = loaded
+        return loaded
+    }
+
+    private func preloadAPIKeys() {
+        var cache: [UUID: String] = [:]
+        for profile in profiles {
+            cache[profile.id] = KeychainStore.load(for: profile.id)
+        }
+        apiKeyCache = cache
+    }
+
+    private func nextSyncTimestamp() -> Date {
+        let now = Date()
+        if let last = lastSyncUpdatedAt, now <= last {
+            return last.addingTimeInterval(0.001)
+        }
+        return now
     }
 
     // MARK: - Profiles & Presets
@@ -102,15 +162,17 @@ final class AppState {
         } else {
             profiles.append(profile)
         }
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            try KeychainStore.save(apiKey: apiKey, for: profile.id)
+            try KeychainStore.save(apiKey: trimmedKey, for: profile.id)
+            apiKeyCache[profile.id] = trimmedKey
         } catch {
-            statusBanner = error.localizedDescription
+            showStatusBanner(error.localizedDescription, autoDismissSeconds: 5)
         }
         if activeProfileID == nil {
             activeProfileID = profile.id
         }
-        lastSyncUpdatedAt = Date()
+        lastSyncUpdatedAt = nextSyncTimestamp()
         persist()
         syncToWatch()
     }
@@ -118,10 +180,11 @@ final class AppState {
     func deleteProfile(_ profile: APIProfile) {
         profiles.removeAll { $0.id == profile.id }
         KeychainStore.delete(for: profile.id)
+        apiKeyCache.removeValue(forKey: profile.id)
         if activeProfileID == profile.id {
             activeProfileID = profiles.first?.id
         }
-        lastSyncUpdatedAt = Date()
+        lastSyncUpdatedAt = nextSyncTimestamp()
         persist()
         syncToWatch()
     }
@@ -132,7 +195,7 @@ final class AppState {
         if let idx = sessions.firstIndex(where: { $0.id == activeSessionID }) {
             sessions[idx].profileID = id
         }
-        lastSyncUpdatedAt = Date()
+        lastSyncUpdatedAt = nextSyncTimestamp()
         persist()
         syncToWatch()
     }
@@ -146,7 +209,7 @@ final class AppState {
         if activePresetID == nil {
             activePresetID = preset.id
         }
-        lastSyncUpdatedAt = Date()
+        lastSyncUpdatedAt = nextSyncTimestamp()
         persist()
         syncToWatch()
     }
@@ -156,7 +219,7 @@ final class AppState {
         if activePresetID == preset.id {
             activePresetID = presets.first?.id
         }
-        lastSyncUpdatedAt = Date()
+        lastSyncUpdatedAt = nextSyncTimestamp()
         persist()
         syncToWatch()
     }
@@ -167,7 +230,7 @@ final class AppState {
         if let idx = sessions.firstIndex(where: { $0.id == activeSessionID }) {
             sessions[idx].presetID = id
         }
-        lastSyncUpdatedAt = Date()
+        lastSyncUpdatedAt = nextSyncTimestamp()
         persist()
         syncToWatch()
     }
@@ -179,7 +242,7 @@ final class AppState {
         if let autoSpeakReplies {
             self.autoSpeakReplies = autoSpeakReplies
         }
-        lastSyncUpdatedAt = Date()
+        lastSyncUpdatedAt = nextSyncTimestamp()
         persist()
         syncToWatch()
     }
@@ -225,13 +288,13 @@ final class AppState {
         guard !prompt.isEmpty else { return }
 
         guard let profile = activeProfile else {
-            statusBanner = "请先添加一个 API 配置。"
+            showStatusBanner("请先添加一个 API 配置。")
             onReplyError?("请先添加一个 API 配置。")
             return
         }
 
         stopStreaming()
-        statusBanner = nil
+        dismissStatusBanner()
 
         let sessionIndex = ensureActiveSessionIndex()
         let sessionID = sessions[sessionIndex].id
@@ -262,6 +325,41 @@ final class AppState {
             guard let self else { return }
             var accumulatedContent = ""
             var accumulatedReasoning = ""
+            var hasFlushedInitial = false
+            var flushTask: Task<Void, Never>?
+
+            func flushNow() {
+                flushTask?.cancel()
+                flushTask = nil
+                self.updateAssistantMessage(
+                    sessionID: sessionID,
+                    messageID: assistantID,
+                    content: accumulatedContent,
+                    reasoning: accumulatedReasoning.isEmpty ? nil : accumulatedReasoning,
+                    isError: false
+                )
+            }
+
+            func scheduleFlush() {
+                if !hasFlushedInitial {
+                    hasFlushedInitial = true
+                    flushNow()
+                    return
+                }
+                guard flushTask == nil else { return }
+                flushTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(60))
+                    guard !Task.isCancelled else { return }
+                    self?.updateAssistantMessage(
+                        sessionID: sessionID,
+                        messageID: assistantID,
+                        content: accumulatedContent,
+                        reasoning: accumulatedReasoning.isEmpty ? nil : accumulatedReasoning,
+                        isError: false
+                    )
+                    flushTask = nil
+                }
+            }
 
             do {
                 let stream = self.apiClient.streamChat(
@@ -272,20 +370,22 @@ final class AppState {
                 )
                 for try await delta in stream {
                     try Task.checkCancellation()
+                    var changed = false
                     if !delta.reasoning.isEmpty {
                         accumulatedReasoning += delta.reasoning
+                        changed = true
                     }
                     if !delta.content.isEmpty {
                         accumulatedContent += delta.content
+                        changed = true
                     }
-                    self.updateAssistantMessage(
-                        sessionID: sessionID,
-                        messageID: assistantID,
-                        content: accumulatedContent,
-                        reasoning: accumulatedReasoning.isEmpty ? nil : accumulatedReasoning,
-                        isError: false
-                    )
+                    if changed {
+                        scheduleFlush()
+                    }
                 }
+
+                flushTask?.cancel()
+                flushTask = nil
 
                 if accumulatedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     let fallback = accumulatedReasoning.isEmpty ? "（模型未返回文本内容）" : "（思考已完成，无正文输出）"
@@ -296,15 +396,28 @@ final class AppState {
                         reasoning: accumulatedReasoning.isEmpty ? nil : accumulatedReasoning,
                         isError: false
                     )
+                } else {
+                    flushNow()
                 }
 
                 self.isStreaming = false
                 self.persist()
-                self.onReplyCompleted?(accumulatedContent)
+                self.onReplyCompleted?(assistantID, accumulatedContent)
             } catch is CancellationError {
+                flushTask?.cancel()
+                flushTask = nil
+                let isEmpty = accumulatedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && accumulatedReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if isEmpty {
+                    self.removeMessage(sessionID: sessionID, messageID: assistantID)
+                } else {
+                    flushNow()
+                }
                 self.isStreaming = false
                 self.persist()
             } catch {
+                flushTask?.cancel()
+                flushTask = nil
                 let message = error.localizedDescription
                 self.updateAssistantMessage(
                     sessionID: sessionID,
@@ -371,14 +484,17 @@ final class AppState {
         let newIDs = Set(envelope.profiles.map(\.id))
         for removedID in oldIDs.subtracting(newIDs) {
             KeychainStore.delete(for: removedID)
+            apiKeyCache.removeValue(forKey: removedID)
         }
 
         self.profiles = envelope.profiles.map(\.profile)
         for item in envelope.profiles {
+            let trimmedKey = item.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
             do {
-                try KeychainStore.save(apiKey: item.apiKey, for: item.profile.id)
+                try KeychainStore.save(apiKey: trimmedKey, for: item.profile.id)
+                apiKeyCache[item.profile.id] = trimmedKey
             } catch {
-                statusBanner = error.localizedDescription
+                showStatusBanner(error.localizedDescription, autoDismissSeconds: 5)
             }
         }
 
@@ -403,7 +519,7 @@ final class AppState {
         self.autoSpeakReplies = envelope.autoSpeakReplies
         self.lastSyncUpdatedAt = envelope.updatedAt
         persist()
-        statusBanner = "已接收最新同步配置（\(profiles.count) 个 API）"
+        showStatusBanner("已接收最新同步配置（\(profiles.count) 个 API）")
     }
 
     // MARK: - Persistence
@@ -468,6 +584,13 @@ final class AppState {
         sessions[sIdx].updatedAt = Date()
     }
 
+    private func removeMessage(sessionID: UUID, messageID: UUID) {
+        guard let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) else {
+            return
+        }
+        sessions[sIdx].messages.removeAll { $0.id == messageID }
+    }
+
     private func stateFileURL() -> URL? {
         guard let appSupport = FileManager.default.urls(
             for: .applicationSupportDirectory,
@@ -485,8 +608,7 @@ final class AppState {
               let data = try? Data(contentsOf: url) else {
             return
         }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        let decoder = SyncCodec.makeJSONDecoder()
         guard let snapshot = try? decoder.decode(AppSnapshot.self, from: data) else {
             return
         }
@@ -514,10 +636,9 @@ final class AppState {
             autoSpeakReplies: autoSpeakReplies,
             lastSyncUpdatedAt: lastSyncUpdatedAt
         )
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        if let data = try? encoder.encode(snapshot) {
-            try? data.write(to: url, options: .atomic)
+        let persistence = self.persistence
+        Task.detached(priority: .utility) {
+            await persistence.save(snapshot, to: url)
         }
     }
 }

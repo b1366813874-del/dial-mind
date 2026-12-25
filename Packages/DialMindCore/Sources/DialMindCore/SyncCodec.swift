@@ -49,26 +49,61 @@ public struct SyncEnvelope: Codable, Equatable, Sendable {
 
 /// Encodes, decodes, compares timestamps, and redacts API keys for display/logging.
 public enum SyncCodec {
-    public static func encode(_ envelope: SyncEnvelope) throws -> Data {
+    /// Creates a JSONEncoder preserving millisecond precision in ISO-8601 timestamps.
+    public static func makeJSONEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        return try encoder.encode(envelope)
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            var container = encoder.singleValueContainer()
+            try container.encode(formatter.string(from: date))
+        }
+        return encoder
+    }
+
+    /// Creates a JSONDecoder accepting fractional-second ISO-8601 timestamps with fallback to whole seconds.
+    public static func makeJSONDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let string = try container.decode(String.self)
+
+            let fractional = ISO8601DateFormatter()
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = fractional.date(from: string) {
+                return date
+            }
+
+            let standard = ISO8601DateFormatter()
+            standard.formatOptions = [.withInternetDateTime]
+            if let date = standard.date(from: string) {
+                return date
+            }
+
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Invalid ISO-8601 date string: \(string)"
+            )
+        }
+        return decoder
+    }
+
+    public static func encode(_ envelope: SyncEnvelope) throws -> Data {
+        try makeJSONEncoder().encode(envelope)
     }
 
     public static func decode(_ data: Data) throws -> SyncEnvelope {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        let envelope = try decoder.decode(SyncEnvelope.self, from: data)
+        let envelope = try makeJSONDecoder().decode(SyncEnvelope.self, from: data)
         guard envelope.schemaVersion <= SyncEnvelope.currentSchemaVersion else {
             throw DialMindError.syncError("同步数据版本过新 (v\(envelope.schemaVersion))，请升级应用。")
         }
         return envelope
     }
 
-    /// Applies an incoming envelope only if it is newer than (or equal to) the local snapshot timestamp.
+    /// Applies an incoming envelope only if its timestamp is strictly newer than the local snapshot timestamp.
     public static func shouldApply(incoming: SyncEnvelope, currentUpdatedAt: Date?) -> Bool {
         guard let currentUpdatedAt else { return true }
-        return incoming.updatedAt >= currentUpdatedAt
+        return incoming.updatedAt > currentUpdatedAt
     }
 
     /// Returns a masked key preview suitable for UI status rows without exposing secrets.

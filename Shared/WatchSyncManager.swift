@@ -11,6 +11,7 @@ final class WatchSyncManager: NSObject {
     private(set) var isReachable = false
     private(set) var lastSyncDate: Date?
     private(set) var lastSyncError: String?
+    private(set) var lastSyncNote: String?
 
     #if os(iOS)
     private(set) var isPaired = false
@@ -18,7 +19,10 @@ final class WatchSyncManager: NSObject {
     #endif
 
     @ObservationIgnored
-    var onReceiveEnvelope: ((SyncEnvelope) -> Void)?
+    private var onReceiveEnvelope: ((SyncEnvelope) -> Void)?
+
+    @ObservationIgnored
+    private var pendingEnvelope: SyncEnvelope?
 
     private static let payloadKey = "dialmind_sync_envelope_v1"
 
@@ -32,6 +36,22 @@ final class WatchSyncManager: NSObject {
         self.session = wcSession
         wcSession.delegate = self
         wcSession.activate()
+    }
+
+    /// Registers the envelope consumer, immediately replays any cached envelope, and checks
+    /// `receivedApplicationContext` so early WCSession activation never drops initial config.
+    func setReceiveHandler(_ handler: @escaping (SyncEnvelope) -> Void) {
+        self.onReceiveEnvelope = handler
+
+        if let pending = pendingEnvelope {
+            pendingEnvelope = nil
+            lastSyncNote = nil
+            handler(pending)
+        }
+
+        if let data = session?.receivedApplicationContext[Self.payloadKey] as? Data {
+            handleIncoming(data: data)
+        }
     }
 
     func sendEnvelope(_ envelope: SyncEnvelope) {
@@ -51,16 +71,19 @@ final class WatchSyncManager: NSObject {
             let data = try SyncCodec.encode(envelope)
             let dict: [String: Any] = [Self.payloadKey: data]
             try session.updateApplicationContext(dict)
-            if session.isReachable {
-                session.sendMessage(dict, replyHandler: nil) { [weak self] error in
-                    let errMessage = error.localizedDescription
-                    Task { @MainActor in
-                        self?.lastSyncError = errMessage
-                    }
-                }
-            }
             lastSyncDate = Date()
             lastSyncError = nil
+            if session.isReachable {
+                lastSyncNote = nil
+                session.sendMessage(dict, replyHandler: nil) { [weak self] _ in
+                    Task { @MainActor in
+                        // Background application context already succeeded; do not treat unreachable sendMessage as failure.
+                        self?.lastSyncNote = "已排队后台同步，手表连上后将自动接收"
+                    }
+                }
+            } else {
+                lastSyncNote = "已排队后台同步，手表连上后将自动接收"
+            }
         } catch {
             lastSyncError = error.localizedDescription
         }
@@ -81,7 +104,12 @@ final class WatchSyncManager: NSObject {
             let envelope = try SyncCodec.decode(data)
             lastSyncDate = Date()
             lastSyncError = nil
-            onReceiveEnvelope?(envelope)
+            lastSyncNote = nil
+            if let onReceiveEnvelope {
+                onReceiveEnvelope(envelope)
+            } else if SyncCodec.shouldApply(incoming: envelope, currentUpdatedAt: pendingEnvelope?.updatedAt) {
+                pendingEnvelope = envelope
+            }
         } catch {
             lastSyncError = error.localizedDescription
         }

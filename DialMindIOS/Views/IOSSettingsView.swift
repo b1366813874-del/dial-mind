@@ -23,6 +23,12 @@ struct IOSSettingsView: View {
                         }
                     }
 
+                    if let syncNote = syncManager.lastSyncNote {
+                        Label(syncNote, systemImage: "clock.badge.checkmark")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
                     if let syncError = syncManager.lastSyncError {
                         Text(syncError)
                             .font(.caption)

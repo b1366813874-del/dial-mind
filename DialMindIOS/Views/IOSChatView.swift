@@ -8,57 +8,84 @@ struct IOSChatView: View {
 
     @State private var draft = ""
     @State private var showHistory = false
+    @State private var isNearBottom = true
     @FocusState private var isComposerFocused: Bool
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                if let banner = appState.statusBanner {
+                    statusBannerBar(banner)
+                }
+
                 if !appState.activeAPIKeyConfigured {
                     configWarningBanner
                 }
 
                 ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 12) {
-                            if appState.currentMessages.isEmpty {
-                                emptyStateView
-                            } else {
-                                ForEach(appState.currentMessages) { message in
-                                    IOSMessageBubble(
-                                        message: message,
-                                        isStreaming: appState.isStreaming && message.id == appState.currentMessages.last?.id,
-                                        onCopy: {
-                                            UIPasteboard.general.string = message.content
-                                        },
-                                        onSpeak: {
-                                            if speaker.isSpeaking {
-                                                speaker.stop()
-                                            } else {
-                                                speaker.speak(message.content)
-                                            }
-                                        },
-                                        onRetry: message.isError ? {
-                                            appState.retryLastMessage()
-                                        } : nil
-                                    )
-                                    .id(message.id)
+                    ZStack(alignment: .bottomTrailing) {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 12) {
+                                if appState.currentMessages.isEmpty {
+                                    emptyStateView
+                                } else {
+                                    ForEach(appState.currentMessages) { message in
+                                        IOSMessageBubble(
+                                            message: message,
+                                            isStreaming: appState.isStreaming && message.id == appState.currentMessages.last?.id,
+                                            isSpeaking: speaker.isSpeaking && speaker.speakingMessageID == message.id,
+                                            onCopy: {
+                                                UIPasteboard.general.string = message.content
+                                                appState.showStatusBanner("已复制到剪贴板", autoDismissSeconds: 1.8)
+                                            },
+                                            onSpeak: {
+                                                speaker.toggleSpeak(message.content, messageID: message.id)
+                                            },
+                                            onRetry: message.isError ? {
+                                                appState.retryLastMessage()
+                                            } : nil
+                                        )
+                                        .id(message.id)
+                                    }
                                 }
+                                Color.clear
+                                    .frame(height: 1)
+                                    .id("bottom")
+                                    .onAppear { isNearBottom = true }
+                                    .onDisappear { isNearBottom = false }
                             }
-                            Color.clear
-                                .frame(height: 1)
-                                .id("bottom")
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                    }
-                    .onChange(of: appState.currentMessages.last?.content) {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            proxy.scrollTo("bottom", anchor: .bottom)
+                        .onChange(of: appState.currentMessages.last?.content) {
+                            if isNearBottom {
+                                proxy.scrollTo("bottom", anchor: .bottom)
+                            }
                         }
-                    }
-                    .onChange(of: appState.currentMessages.count) {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            proxy.scrollTo("bottom", anchor: .bottom)
+                        .onChange(of: appState.currentMessages.count) {
+                            if isNearBottom {
+                                proxy.scrollTo("bottom", anchor: .bottom)
+                            }
+                        }
+
+                        if !isNearBottom && !appState.currentMessages.isEmpty {
+                            Button {
+                                isNearBottom = true
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    proxy.scrollTo("bottom", anchor: .bottom)
+                                }
+                            } label: {
+                                Label("回到底部", systemImage: "arrow.down")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(.ultraThinMaterial)
+                                    .clipShape(Capsule())
+                                    .shadow(radius: 3, y: 1)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.trailing, 14)
+                            .padding(.bottom, 10)
                         }
                     }
                 }
@@ -92,6 +119,29 @@ struct IOSChatView: View {
                 IOSSessionHistorySheet()
             }
         }
+    }
+
+    private func statusBannerBar(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.tint)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            Spacer()
+            Button {
+                appState.dismissStatusBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color.accentColor.opacity(0.12))
     }
 
     private var configWarningBanner: some View {
@@ -234,6 +284,7 @@ struct IOSChatView: View {
         let text = draft
         draft = ""
         isComposerFocused = false
+        isNearBottom = true
         appState.sendMessage(text)
     }
 }
@@ -241,6 +292,7 @@ struct IOSChatView: View {
 private struct IOSMessageBubble: View {
     let message: ChatMessage
     let isStreaming: Bool
+    let isSpeaking: Bool
     let onCopy: () -> Void
     let onSpeak: () -> Void
     let onRetry: (() -> Void)?
@@ -278,8 +330,12 @@ private struct IOSMessageBubble: View {
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
-                    } else {
+                    } else if message.isError {
                         Text(message.content)
+                            .font(.body)
+                            .textSelection(.enabled)
+                    } else {
+                        MarkdownText(text: message.content)
                             .font(.body)
                             .textSelection(.enabled)
                     }
@@ -296,8 +352,12 @@ private struct IOSMessageBubble: View {
                             Label("复制", systemImage: "doc.on.doc")
                         }
                         Button(action: onSpeak) {
-                            Label("朗读", systemImage: "speaker.wave.2")
+                            Label(
+                                isSpeaking ? "停止" : "朗读",
+                                systemImage: isSpeaking ? "speaker.slash.fill" : "speaker.wave.2"
+                            )
                         }
+                        .foregroundStyle(isSpeaking ? Color.accentColor : .secondary)
                         if let onRetry {
                             Button(action: onRetry) {
                                 Label("重试", systemImage: "arrow.clockwise")

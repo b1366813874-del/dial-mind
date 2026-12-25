@@ -12,43 +12,63 @@ struct IOSProfilesView: View {
             List {
                 Section("已配置接口（保存后自动同步手表）") {
                     ForEach(appState.profiles) { profile in
-                        Button {
-                            editingProfile = profile
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: profile.id == appState.activeProfile?.id ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(profile.id == appState.activeProfile?.id ? Color.accentColor : .secondary)
-                                    .onTapGesture {
-                                        appState.selectProfile(profile.id)
-                                    }
+                        let isActive = profile.id == appState.activeProfile?.id
+                        HStack(spacing: 12) {
+                            Button {
+                                appState.selectProfile(profile.id)
+                            } label: {
+                                Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                                    .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(isActive ? "当前激活配置" : "设为当前激活配置")
 
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        Text(profile.name)
-                                            .font(.headline)
-                                            .foregroundStyle(.primary)
-                                        Text(profile.protocolKind.displayName)
-                                            .font(.caption2)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.accentColor.opacity(0.14))
-                                            .clipShape(Capsule())
+                            Button {
+                                editingProfile = profile
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 6) {
+                                            Text(profile.name)
+                                                .font(.headline)
+                                                .foregroundStyle(.primary)
+                                            Text(profile.protocolKind.displayName)
+                                                .font(.caption2)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.accentColor.opacity(0.14))
+                                                .clipShape(Capsule())
+                                        }
+                                        Text(profile.model)
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                        let masked = SyncCodec.redactedKey(appState.apiKey(for: profile.id))
+                                        Text("Key: \(masked)")
+                                            .font(.caption)
+                                            .foregroundStyle(masked == "未设置" ? .orange : .secondary)
                                     }
-                                    Text(profile.model)
-                                        .font(.subheadline)
-                                        .foregroundStyle(.secondary)
-                                    let masked = SyncCodec.redactedKey(appState.apiKey(for: profile.id))
-                                    Text("Key: \(masked)")
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
                                         .font(.caption)
-                                        .foregroundStyle(masked == "未设置" ? .orange : .secondary)
+                                        .foregroundStyle(.tertiary)
                                 }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption)
-                                    .foregroundStyle(.tertiary)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                            if !isActive {
+                                Button {
+                                    appState.selectProfile(profile.id)
+                                } label: {
+                                    Label("设为激活", systemImage: "checkmark.circle")
+                                }
+                                .tint(.accentColor)
                             }
                         }
-                        .buttonStyle(.plain)
                     }
                     .onDelete { offsets in
                         let targets = offsets.map { appState.profiles[$0] }
@@ -101,12 +121,21 @@ struct IOSProfilesView: View {
     }
 }
 
+private struct HeaderEntry: Identifiable {
+    let id = UUID()
+    var key: String
+    var value: String
+}
+
 struct IOSProfileEditorView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
 
     @State private var draft: APIProfile
     @State private var apiKey: String
+    @State private var headerEntries: [HeaderEntry]
+    @State private var newHeaderKey = ""
+    @State private var newHeaderValue = ""
     @State private var isTesting = false
     @State private var testResultText: String?
     @State private var testSucceeded = false
@@ -114,6 +143,10 @@ struct IOSProfileEditorView: View {
     init(profile: APIProfile, initialAPIKey: String) {
         _draft = State(initialValue: profile)
         _apiKey = State(initialValue: initialAPIKey)
+        let sorted = profile.customHeaders
+            .sorted { $0.key.localizedCompare($1.key) == .orderedAscending }
+            .map { HeaderEntry(key: $0.key, value: $0.value) }
+        _headerEntries = State(initialValue: sorted)
     }
 
     private var matchedTemplate: ProviderTemplate? {
@@ -181,6 +214,45 @@ struct IOSProfileEditorView: View {
                     Stepper("最大输出 Token：\(draft.maxTokens)", value: $draft.maxTokens, in: 128...8192, step: 128)
                 }
 
+                Section("自定义请求头 (Custom Headers)") {
+                    ForEach($headerEntries) { $entry in
+                        HStack(spacing: 8) {
+                            TextField("Header 名", text: $entry.key)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.caption)
+                            TextField("值", text: $entry.value)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.caption)
+                        }
+                    }
+                    .onDelete { offsets in
+                        headerEntries.remove(atOffsets: offsets)
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField("新增 Header（如 HTTP-Referer）", text: $newHeaderKey)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.caption)
+                        TextField("值", text: $newHeaderValue)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.caption)
+                        Button {
+                            addHeaderEntry()
+                        } label: {
+                            Image(systemName: "plus.circle.fill")
+                                .foregroundStyle(.tint)
+                        }
+                        .disabled(
+                            newHeaderKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || newHeaderValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        )
+                    }
+                }
+
                 Section("连通性测试") {
                     Button {
                         runConnectionTest()
@@ -203,6 +275,16 @@ struct IOSProfileEditorView: View {
                 }
 
                 Section {
+                    Button("设为当前激活配置") {
+                        syncHeadersIntoDraft()
+                        appState.upsertProfile(draft, apiKey: apiKey)
+                        appState.selectProfile(draft.id)
+                        dismiss()
+                    }
+                    .disabled(draft.name.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+
+                Section {
                     Text("API Key 仅保存在本机钥匙串 (Keychain)，并通过 Apple WatchConnectivity 加密通道同步至你配对的手表，不会上传至任何第三方服务器。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -216,6 +298,7 @@ struct IOSProfileEditorView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("保存并同步") {
+                        syncHeadersIntoDraft()
                         appState.upsertProfile(draft, apiKey: apiKey)
                         dismiss()
                     }
@@ -225,7 +308,34 @@ struct IOSProfileEditorView: View {
         }
     }
 
+    private func addHeaderEntry() {
+        let key = newHeaderKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = newHeaderValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, !value.isEmpty else { return }
+        headerEntries.append(HeaderEntry(key: key, value: value))
+        newHeaderKey = ""
+        newHeaderValue = ""
+    }
+
+    private func syncHeadersIntoDraft() {
+        var headers: [String: String] = [:]
+        for entry in headerEntries {
+            let key = entry.key.trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = entry.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !key.isEmpty && !value.isEmpty {
+                headers[key] = value
+            }
+        }
+        let pendingKey = newHeaderKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pendingValue = newHeaderValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !pendingKey.isEmpty && !pendingValue.isEmpty {
+            headers[pendingKey] = pendingValue
+        }
+        draft.customHeaders = headers
+    }
+
     private func runConnectionTest() {
+        syncHeadersIntoDraft()
         isTesting = true
         testResultText = nil
         let snapshotProfile = draft

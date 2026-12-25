@@ -76,6 +76,12 @@ struct WatchSwitchView: View {
                         .foregroundStyle(syncManager.isReachable ? .green : .secondary)
                 }
 
+                if let note = syncManager.lastSyncNote {
+                    Text(note)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
                 Button {
                     runQuickTest()
                 } label: {
@@ -100,10 +106,18 @@ struct WatchSwitchView: View {
             }
 
             Section("独立配置") {
+                if let active = appState.activeProfile {
+                    NavigationLink {
+                        WatchManualSetupView(editingProfile: active)
+                    } label: {
+                        Label("修改当前 API", systemImage: "pencil.circle")
+                            .font(.caption)
+                    }
+                }
                 NavigationLink {
                     WatchManualSetupView()
                 } label: {
-                    Label("手表端添加 / 修改 API", systemImage: "plus.circle")
+                    Label("添加新 API", systemImage: "plus.circle")
                         .font(.caption)
                 }
             }

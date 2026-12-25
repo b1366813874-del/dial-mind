@@ -75,6 +75,7 @@ private struct IOSPresetEditorView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var draft: AssistantPreset
+    @State private var newStarter = ""
 
     private let iconOptions = [
         "bolt.fill", "sparkles", "globe", "book.closed.fill",
@@ -114,8 +115,37 @@ private struct IOSPresetEditorView: View {
                         .frame(minHeight: 140)
                 }
 
+                Section("快捷开场白 (Quick Starters)") {
+                    ForEach(Array(draft.quickStarters.enumerated()), id: \.offset) { index, starter in
+                        Text(starter)
+                            .font(.subheadline)
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    draft.quickStarters.remove(at: index)
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
+                    }
+                    .onDelete { offsets in
+                        draft.quickStarters.remove(atOffsets: offsets)
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField("添加一句常用提问…", text: $newStarter)
+                        Button {
+                            addStarter()
+                        } label: {
+                            Image(systemName: "plus.circle.fill")
+                                .foregroundStyle(.tint)
+                        }
+                        .disabled(newStarter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
                 Section {
                     Button("设为当前默认预设") {
+                        commitPendingStarter()
                         appState.upsertPreset(draft)
                         appState.selectPreset(draft.id)
                         dismiss()
@@ -130,6 +160,7 @@ private struct IOSPresetEditorView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("保存") {
+                        commitPendingStarter()
                         appState.upsertPreset(draft)
                         dismiss()
                     }
@@ -137,5 +168,16 @@ private struct IOSPresetEditorView: View {
                 }
             }
         }
+    }
+
+    private func addStarter() {
+        let trimmed = newStarter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        draft.quickStarters.append(trimmed)
+        newStarter = ""
+    }
+
+    private func commitPendingStarter() {
+        addStarter()
     }
 }
