@@ -81,6 +81,14 @@ private actor SnapshotPersistence {
 }
 
 @MainActor
+private final class StreamBuffer {
+    var content = ""
+    var reasoning = ""
+    var hasFlushedInitial = false
+    var flushTask: Task<Void, Never>?
+}
+
+@MainActor
 @Observable
 final class AppState {
     var profiles: [APIProfile] = []
@@ -404,44 +412,43 @@ final class AppState {
         let streamID = UUID()
         activeStreamID = streamID
         isStreaming = true
-        streamTask = Task { [weak self] in
+        streamTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            var accumulatedContent = ""
-            var accumulatedReasoning = ""
+            let buffer = StreamBuffer()
             var sentenceSplitter = SentenceStreamSplitter()
-            var hasFlushedInitial = false
-            var flushTask: Task<Void, Never>?
 
+            @MainActor
             func flushNow() {
-                flushTask?.cancel()
-                flushTask = nil
+                buffer.flushTask?.cancel()
+                buffer.flushTask = nil
                 self.updateAssistantMessage(
                     sessionID: sessionID,
                     messageID: assistantID,
-                    content: accumulatedContent,
-                    reasoning: accumulatedReasoning.isEmpty ? nil : accumulatedReasoning,
+                    content: buffer.content,
+                    reasoning: buffer.reasoning.isEmpty ? nil : buffer.reasoning,
                     isError: false
                 )
             }
 
+            @MainActor
             func scheduleFlush() {
-                if !hasFlushedInitial {
-                    hasFlushedInitial = true
+                if !buffer.hasFlushedInitial {
+                    buffer.hasFlushedInitial = true
                     flushNow()
                     return
                 }
-                guard flushTask == nil else { return }
-                flushTask = Task { [weak self] in
+                guard buffer.flushTask == nil else { return }
+                buffer.flushTask = Task { @MainActor [weak self, buffer] in
                     try? await Task.sleep(for: .milliseconds(60))
-                    guard !Task.isCancelled, self?.activeStreamID == streamID else { return }
-                    self?.updateAssistantMessage(
+                    guard !Task.isCancelled, let self, self.activeStreamID == streamID else { return }
+                    self.updateAssistantMessage(
                         sessionID: sessionID,
                         messageID: assistantID,
-                        content: accumulatedContent,
-                        reasoning: accumulatedReasoning.isEmpty ? nil : accumulatedReasoning,
+                        content: buffer.content,
+                        reasoning: buffer.reasoning.isEmpty ? nil : buffer.reasoning,
                         isError: false
                     )
-                    flushTask = nil
+                    buffer.flushTask = nil
                 }
             }
 
@@ -456,11 +463,11 @@ final class AppState {
                     try Task.checkCancellation()
                     var changed = false
                     if !delta.reasoning.isEmpty {
-                        accumulatedReasoning += delta.reasoning
+                        buffer.reasoning += delta.reasoning
                         changed = true
                     }
                     if !delta.content.isEmpty {
-                        accumulatedContent += delta.content
+                        buffer.content += delta.content
                         changed = true
                         if self.autoSpeakReplies && self.activeStreamID == streamID {
                             for sentence in sentenceSplitter.feed(delta.content) {
@@ -473,16 +480,16 @@ final class AppState {
                     }
                 }
 
-                flushTask?.cancel()
-                flushTask = nil
+                buffer.flushTask?.cancel()
+                buffer.flushTask = nil
 
-                if accumulatedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let fallback = accumulatedReasoning.isEmpty ? "（模型未返回文本内容）" : "（思考已完成，无正文输出）"
+                if buffer.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let fallback = buffer.reasoning.isEmpty ? "（模型未返回文本内容）" : "（思考已完成，无正文输出）"
                     self.updateAssistantMessage(
                         sessionID: sessionID,
                         messageID: assistantID,
                         content: fallback,
-                        reasoning: accumulatedReasoning.isEmpty ? nil : accumulatedReasoning,
+                        reasoning: buffer.reasoning.isEmpty ? nil : buffer.reasoning,
                         isError: false
                     )
                 } else {
@@ -499,12 +506,12 @@ final class AppState {
                 self.activeStreamID = nil
                 self.streamTask = nil
                 self.isStreaming = false
-                self.onReplyCompleted?(assistantID, accumulatedContent)
+                self.onReplyCompleted?(assistantID, buffer.content)
             } catch is CancellationError {
-                flushTask?.cancel()
-                flushTask = nil
-                let isEmpty = accumulatedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    && accumulatedReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                buffer.flushTask?.cancel()
+                buffer.flushTask = nil
+                let isEmpty = buffer.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && buffer.reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 if isEmpty {
                     self.removeMessage(sessionID: sessionID, messageID: assistantID)
                 } else {
@@ -516,14 +523,14 @@ final class AppState {
                 self.streamTask = nil
                 self.isStreaming = false
             } catch {
-                flushTask?.cancel()
-                flushTask = nil
+                buffer.flushTask?.cancel()
+                buffer.flushTask = nil
                 let message = error.localizedDescription
                 self.updateAssistantMessage(
                     sessionID: sessionID,
                     messageID: assistantID,
                     content: message,
-                    reasoning: accumulatedReasoning.isEmpty ? nil : accumulatedReasoning,
+                    reasoning: buffer.reasoning.isEmpty ? nil : buffer.reasoning,
                     isError: true
                 )
                 self.persist()

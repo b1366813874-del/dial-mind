@@ -24,7 +24,7 @@ final class WatchSyncManager: NSObject {
     @ObservationIgnored
     private var pendingEnvelope: SyncEnvelope?
 
-    private static let payloadKey = "dialmind_sync_envelope_v1"
+    nonisolated private static let payloadKey = "dialmind_sync_envelope_v1"
 
     @ObservationIgnored
     private var session: WCSession?
