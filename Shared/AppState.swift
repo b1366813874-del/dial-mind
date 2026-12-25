@@ -1,0 +1,532 @@
+import Foundation
+import Observation
+import DialMindCore
+
+struct AppSnapshot: Codable, Sendable {
+    var profiles: [APIProfile]
+    var activeProfileID: UUID?
+    var presets: [AssistantPreset]
+    var activePresetID: UUID?
+    var sessions: [ChatSession]
+    var activeSessionID: UUID?
+    var maxContextTurns: Int
+    var autoSpeakReplies: Bool
+    var lastSyncUpdatedAt: Date?
+}
+
+@MainActor
+@Observable
+final class AppState {
+    var profiles: [APIProfile] = []
+    var activeProfileID: UUID?
+    var presets: [AssistantPreset] = []
+    var activePresetID: UUID?
+    var sessions: [ChatSession] = []
+    var activeSessionID: UUID?
+    var maxContextTurns: Int = 6
+    var autoSpeakReplies: Bool = false
+    var lastSyncUpdatedAt: Date?
+
+    var isStreaming: Bool = false
+    var statusBanner: String?
+
+    @ObservationIgnored
+    var onReplyCompleted: ((String) -> Void)?
+
+    @ObservationIgnored
+    var onReplyError: ((String) -> Void)?
+
+    @ObservationIgnored
+    private let apiClient = APIClient()
+
+    @ObservationIgnored
+    private var streamTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private weak var syncManager: WatchSyncManager?
+
+    init() {
+        loadSnapshot()
+        ensureDefaults()
+    }
+
+    func attachSyncManager(_ manager: WatchSyncManager) {
+        self.syncManager = manager
+        manager.onReceiveEnvelope = { [weak self] envelope in
+            self?.applyIncomingSync(envelope)
+        }
+    }
+
+    // MARK: - Computed Properties
+
+    var activeProfile: APIProfile? {
+        profiles.first(where: { $0.id == activeProfileID }) ?? profiles.first
+    }
+
+    var activePreset: AssistantPreset? {
+        presets.first(where: { $0.id == activePresetID }) ?? presets.first
+    }
+
+    var activeSession: ChatSession? {
+        sessions.first(where: { $0.id == activeSessionID }) ?? sessions.first
+    }
+
+    var currentMessages: [ChatMessage] {
+        activeSession?.messages ?? []
+    }
+
+    var activeAPIKeyConfigured: Bool {
+        guard let profile = activeProfile else { return false }
+        let key = apiKey(for: profile.id)
+        if !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        if let url = try? EndpointBuilder.resolveURL(for: profile, streaming: false),
+           let host = url.host {
+            return EndpointBuilder.isLocalHost(host)
+        }
+        return false
+    }
+
+    // MARK: - Keychain Access
+
+    func apiKey(for profileID: UUID) -> String {
+        KeychainStore.load(for: profileID)
+    }
+
+    // MARK: - Profiles & Presets
+
+    func upsertProfile(_ profile: APIProfile, apiKey: String) {
+        if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
+            profiles[idx] = profile
+        } else {
+            profiles.append(profile)
+        }
+        do {
+            try KeychainStore.save(apiKey: apiKey, for: profile.id)
+        } catch {
+            statusBanner = error.localizedDescription
+        }
+        if activeProfileID == nil {
+            activeProfileID = profile.id
+        }
+        lastSyncUpdatedAt = Date()
+        persist()
+        syncToWatch()
+    }
+
+    func deleteProfile(_ profile: APIProfile) {
+        profiles.removeAll { $0.id == profile.id }
+        KeychainStore.delete(for: profile.id)
+        if activeProfileID == profile.id {
+            activeProfileID = profiles.first?.id
+        }
+        lastSyncUpdatedAt = Date()
+        persist()
+        syncToWatch()
+    }
+
+    func selectProfile(_ id: UUID) {
+        guard profiles.contains(where: { $0.id == id }) else { return }
+        activeProfileID = id
+        if let idx = sessions.firstIndex(where: { $0.id == activeSessionID }) {
+            sessions[idx].profileID = id
+        }
+        lastSyncUpdatedAt = Date()
+        persist()
+        syncToWatch()
+    }
+
+    func upsertPreset(_ preset: AssistantPreset) {
+        if let idx = presets.firstIndex(where: { $0.id == preset.id }) {
+            presets[idx] = preset
+        } else {
+            presets.append(preset)
+        }
+        if activePresetID == nil {
+            activePresetID = preset.id
+        }
+        lastSyncUpdatedAt = Date()
+        persist()
+        syncToWatch()
+    }
+
+    func deletePreset(_ preset: AssistantPreset) {
+        presets.removeAll { $0.id == preset.id }
+        if activePresetID == preset.id {
+            activePresetID = presets.first?.id
+        }
+        lastSyncUpdatedAt = Date()
+        persist()
+        syncToWatch()
+    }
+
+    func selectPreset(_ id: UUID) {
+        guard presets.contains(where: { $0.id == id }) else { return }
+        activePresetID = id
+        if let idx = sessions.firstIndex(where: { $0.id == activeSessionID }) {
+            sessions[idx].presetID = id
+        }
+        lastSyncUpdatedAt = Date()
+        persist()
+        syncToWatch()
+    }
+
+    func updatePreferences(maxContextTurns: Int? = nil, autoSpeakReplies: Bool? = nil) {
+        if let maxContextTurns {
+            self.maxContextTurns = max(1, min(20, maxContextTurns))
+        }
+        if let autoSpeakReplies {
+            self.autoSpeakReplies = autoSpeakReplies
+        }
+        lastSyncUpdatedAt = Date()
+        persist()
+        syncToWatch()
+    }
+
+    // MARK: - Sessions & Chat
+
+    func startNewSession() {
+        stopStreaming()
+        let session = ChatSession(
+            title: "新对话",
+            profileID: activeProfileID,
+            presetID: activePresetID
+        )
+        sessions.insert(session, at: 0)
+        activeSessionID = session.id
+        persist()
+    }
+
+    func selectSession(_ id: UUID) {
+        guard sessions.contains(where: { $0.id == id }) else { return }
+        stopStreaming()
+        activeSessionID = id
+        persist()
+    }
+
+    func deleteSession(_ id: UUID) {
+        if activeSessionID == id {
+            stopStreaming()
+        }
+        sessions.removeAll { $0.id == id }
+        if activeSessionID == id {
+            activeSessionID = sessions.first?.id
+        }
+        if sessions.isEmpty {
+            startNewSession()
+        } else {
+            persist()
+        }
+    }
+
+    func sendMessage(_ rawText: String) {
+        let prompt = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return }
+
+        guard let profile = activeProfile else {
+            statusBanner = "请先添加一个 API 配置。"
+            onReplyError?("请先添加一个 API 配置。")
+            return
+        }
+
+        stopStreaming()
+        statusBanner = nil
+
+        let sessionIndex = ensureActiveSessionIndex()
+        let sessionID = sessions[sessionIndex].id
+
+        let userMessage = ChatMessage(role: .user, content: prompt)
+        sessions[sessionIndex].messages.append(userMessage)
+        if sessions[sessionIndex].messages.filter({ $0.role == .user }).count == 1 {
+            sessions[sessionIndex].title = ConversationHelper.generateTitle(from: prompt)
+        }
+        sessions[sessionIndex].profileID = profile.id
+        sessions[sessionIndex].presetID = activePresetID
+        sessions[sessionIndex].updatedAt = Date()
+
+        let placeholder = ChatMessage(role: .assistant, content: "")
+        let assistantID = placeholder.id
+        sessions[sessionIndex].messages.append(placeholder)
+        persist()
+
+        let contextMessages = ConversationHelper.trimContext(
+            messages: Array(sessions[sessionIndex].messages.dropLast()),
+            maxTurns: maxContextTurns
+        )
+        let key = apiKey(for: profile.id)
+        let systemPrompt = activePreset?.systemPrompt
+
+        isStreaming = true
+        streamTask = Task { [weak self] in
+            guard let self else { return }
+            var accumulatedContent = ""
+            var accumulatedReasoning = ""
+
+            do {
+                let stream = self.apiClient.streamChat(
+                    profile: profile,
+                    apiKey: key,
+                    systemPrompt: systemPrompt,
+                    messages: contextMessages
+                )
+                for try await delta in stream {
+                    try Task.checkCancellation()
+                    if !delta.reasoning.isEmpty {
+                        accumulatedReasoning += delta.reasoning
+                    }
+                    if !delta.content.isEmpty {
+                        accumulatedContent += delta.content
+                    }
+                    self.updateAssistantMessage(
+                        sessionID: sessionID,
+                        messageID: assistantID,
+                        content: accumulatedContent,
+                        reasoning: accumulatedReasoning.isEmpty ? nil : accumulatedReasoning,
+                        isError: false
+                    )
+                }
+
+                if accumulatedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let fallback = accumulatedReasoning.isEmpty ? "（模型未返回文本内容）" : "（思考已完成，无正文输出）"
+                    self.updateAssistantMessage(
+                        sessionID: sessionID,
+                        messageID: assistantID,
+                        content: fallback,
+                        reasoning: accumulatedReasoning.isEmpty ? nil : accumulatedReasoning,
+                        isError: false
+                    )
+                }
+
+                self.isStreaming = false
+                self.persist()
+                self.onReplyCompleted?(accumulatedContent)
+            } catch is CancellationError {
+                self.isStreaming = false
+                self.persist()
+            } catch {
+                let message = error.localizedDescription
+                self.updateAssistantMessage(
+                    sessionID: sessionID,
+                    messageID: assistantID,
+                    content: message,
+                    reasoning: accumulatedReasoning.isEmpty ? nil : accumulatedReasoning,
+                    isError: true
+                )
+                self.isStreaming = false
+                self.persist()
+                self.onReplyError?(message)
+            }
+        }
+    }
+
+    func retryLastMessage() {
+        guard let sessionIdx = sessions.firstIndex(where: { $0.id == activeSessionID }),
+              let lastUser = sessions[sessionIdx].messages.last(where: { $0.role == .user }) else {
+            return
+        }
+        let prompt = lastUser.content
+        if let lastAssistantIdx = sessions[sessionIdx].messages.lastIndex(where: { $0.id != lastUser.id }) {
+            let lastUserIdx = sessions[sessionIdx].messages.lastIndex(where: { $0.id == lastUser.id }) ?? 0
+            if lastAssistantIdx > lastUserIdx {
+                sessions[sessionIdx].messages.removeSubrange(lastUserIdx..<sessions[sessionIdx].messages.count)
+            } else {
+                sessions[sessionIdx].messages.removeSubrange(lastUserIdx..<sessions[sessionIdx].messages.count)
+            }
+        } else {
+            sessions[sessionIdx].messages.removeAll { $0.id == lastUser.id }
+        }
+        persist()
+        sendMessage(prompt)
+    }
+
+    func stopStreaming() {
+        streamTask?.cancel()
+        streamTask = nil
+        isStreaming = false
+    }
+
+    // MARK: - Connectivity Testing
+
+    func testConnection(profile: APIProfile, apiKey: String) async throws -> ConnectionTestResult {
+        try await apiClient.testConnection(profile: profile, apiKey: apiKey)
+    }
+
+    // MARK: - WatchConnectivity Sync
+
+    func buildSyncEnvelope() -> SyncEnvelope {
+        let items = profiles.map { SyncedProfileItem(profile: $0, apiKey: apiKey(for: $0.id)) }
+        return SyncEnvelope(
+            updatedAt: lastSyncUpdatedAt ?? Date(),
+            profiles: items,
+            activeProfileID: activeProfileID,
+            presets: presets,
+            activePresetID: activePresetID,
+            maxContextTurns: maxContextTurns,
+            autoSpeakReplies: autoSpeakReplies
+        )
+    }
+
+    func syncToWatch() {
+        syncManager?.sendEnvelope(buildSyncEnvelope())
+    }
+
+    func applyIncomingSync(_ envelope: SyncEnvelope) {
+        guard SyncCodec.shouldApply(incoming: envelope, currentUpdatedAt: lastSyncUpdatedAt) else {
+            return
+        }
+
+        let oldIDs = Set(profiles.map(\.id))
+        let newIDs = Set(envelope.profiles.map(\.id))
+        for removedID in oldIDs.subtracting(newIDs) {
+            KeychainStore.delete(for: removedID)
+        }
+
+        self.profiles = envelope.profiles.map(\.profile)
+        for item in envelope.profiles {
+            do {
+                try KeychainStore.save(apiKey: item.apiKey, for: item.profile.id)
+            } catch {
+                statusBanner = error.localizedDescription
+            }
+        }
+
+        if let incomingProfileID = envelope.activeProfileID,
+           profiles.contains(where: { $0.id == incomingProfileID }) {
+            self.activeProfileID = incomingProfileID
+        } else {
+            self.activeProfileID = profiles.first?.id
+        }
+
+        if !envelope.presets.isEmpty {
+            self.presets = envelope.presets
+        }
+        if let incomingPresetID = envelope.activePresetID,
+           presets.contains(where: { $0.id == incomingPresetID }) {
+            self.activePresetID = incomingPresetID
+        } else {
+            self.activePresetID = presets.first?.id
+        }
+
+        self.maxContextTurns = max(1, min(20, envelope.maxContextTurns))
+        self.autoSpeakReplies = envelope.autoSpeakReplies
+        self.lastSyncUpdatedAt = envelope.updatedAt
+        persist()
+        statusBanner = "已接收最新同步配置（\(profiles.count) 个 API）"
+    }
+
+    // MARK: - Persistence
+
+    private func ensureDefaults() {
+        if profiles.isEmpty {
+            profiles = APIProfile.defaultProfiles()
+            activeProfileID = profiles.first?.id
+        } else if activeProfileID == nil {
+            activeProfileID = profiles.first?.id
+        }
+
+        if presets.isEmpty {
+            presets = AssistantPreset.defaultPresets()
+            activePresetID = presets.first?.id
+        } else if activePresetID == nil {
+            activePresetID = presets.first?.id
+        }
+
+        if sessions.isEmpty {
+            let initial = ChatSession(
+                title: "新对话",
+                profileID: activeProfileID,
+                presetID: activePresetID
+            )
+            sessions = [initial]
+            activeSessionID = initial.id
+        } else if activeSessionID == nil {
+            activeSessionID = sessions.first?.id
+        }
+        persist()
+    }
+
+    private func ensureActiveSessionIndex() -> Int {
+        if let idx = sessions.firstIndex(where: { $0.id == activeSessionID }) {
+            return idx
+        }
+        let session = ChatSession(
+            title: "新对话",
+            profileID: activeProfileID,
+            presetID: activePresetID
+        )
+        sessions.insert(session, at: 0)
+        activeSessionID = session.id
+        return 0
+    }
+
+    private func updateAssistantMessage(
+        sessionID: UUID,
+        messageID: UUID,
+        content: String,
+        reasoning: String?,
+        isError: Bool
+    ) {
+        guard let sIdx = sessions.firstIndex(where: { $0.id == sessionID }),
+              let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == messageID }) else {
+            return
+        }
+        sessions[sIdx].messages[mIdx].content = content
+        sessions[sIdx].messages[mIdx].reasoning = reasoning
+        sessions[sIdx].messages[mIdx].isError = isError
+        sessions[sIdx].updatedAt = Date()
+    }
+
+    private func stateFileURL() -> URL? {
+        guard let appSupport = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first else {
+            return nil
+        }
+        let dir = appSupport.appendingPathComponent("DialMind", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("state.json")
+    }
+
+    private func loadSnapshot() {
+        guard let url = stateFileURL(),
+              let data = try? Data(contentsOf: url) else {
+            return
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let snapshot = try? decoder.decode(AppSnapshot.self, from: data) else {
+            return
+        }
+        self.profiles = snapshot.profiles
+        self.activeProfileID = snapshot.activeProfileID
+        self.presets = snapshot.presets
+        self.activePresetID = snapshot.activePresetID
+        self.sessions = snapshot.sessions
+        self.activeSessionID = snapshot.activeSessionID
+        self.maxContextTurns = snapshot.maxContextTurns
+        self.autoSpeakReplies = snapshot.autoSpeakReplies
+        self.lastSyncUpdatedAt = snapshot.lastSyncUpdatedAt
+    }
+
+    private func persist() {
+        guard let url = stateFileURL() else { return }
+        let snapshot = AppSnapshot(
+            profiles: profiles,
+            activeProfileID: activeProfileID,
+            presets: presets,
+            activePresetID: activePresetID,
+            sessions: Array(sessions.prefix(30)),
+            activeSessionID: activeSessionID,
+            maxContextTurns: maxContextTurns,
+            autoSpeakReplies: autoSpeakReplies,
+            lastSyncUpdatedAt: lastSyncUpdatedAt
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(snapshot) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+}

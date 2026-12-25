@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  core-tests:
+    name: DialMindCore Tests (Linux Swift 6.0)
+    runs-on: ubuntu-24.04
+    container: swift:6.0-noble
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Print Swift version
+        run: swift --version
+
+      - name: Run DialMindCore unit tests
+        run: swift test --package-path Packages/DialMindCore
+
+  apple-build:
+    name: XcodeGen + iOS & watchOS Build
+    runs-on: macos-15-intel
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build DialMind (iOS Simulator)
+        run: |
+          xcodebuild \
+            -project DialMind.xcodeproj \
+            -scheme DialMind \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Build DialMindWatch (watchOS Simulator)
+        run: |
+          xcodebuild \
+            -project DialMind.xcodeproj \
+            -scheme DialMindWatch \
+            -configuration Debug \
+            -destination 'generic/platform=watchOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            build

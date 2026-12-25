@@ -1,0 +1,273 @@
+import SwiftUI
+import WatchKit
+import DialMindCore
+
+struct WatchChatView: View {
+    @Environment(AppState.self) private var appState
+    @Environment(SpeechSpeaker.self) private var speaker
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    activeHeaderPill
+
+                    if !appState.activeAPIKeyConfigured {
+                        missingKeyCard
+                    }
+
+                    if appState.currentMessages.isEmpty {
+                        emptyPromptSection
+                    } else {
+                        ForEach(appState.currentMessages) { message in
+                            WatchMessageBubble(
+                                message: message,
+                                isStreaming: appState.isStreaming && message.id == appState.currentMessages.last?.id,
+                                onSpeak: {
+                                    if speaker.isSpeaking {
+                                        speaker.stop()
+                                    } else {
+                                        speaker.speak(message.content)
+                                    }
+                                },
+                                onRetry: message.isError ? {
+                                    appState.retryLastMessage()
+                                } : nil
+                            )
+                            .id(message.id)
+                        }
+                    }
+
+                    actionControls
+                        .id("bottom")
+                }
+                .padding(.horizontal, 4)
+                .padding(.bottom, 12)
+            }
+            .onChange(of: appState.currentMessages.last?.content) {
+                withAnimation(.easeOut(duration: 0.15)) {
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
+            }
+            .onChange(of: appState.currentMessages.count) {
+                withAnimation(.easeOut(duration: 0.15)) {
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
+            }
+        }
+        .navigationTitle("腕智")
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                NavigationLink {
+                    WatchHistoryView()
+                } label: {
+                    Image(systemName: "clock")
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink {
+                    WatchSwitchView()
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                }
+            }
+        }
+    }
+
+    private var activeHeaderPill: some View {
+        NavigationLink {
+            WatchSwitchView()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: appState.activePreset?.systemIcon ?? "bolt.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.tint)
+                Text(appState.activeProfile?.name ?? "未配置")
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                Text("·")
+                    .foregroundStyle(.secondary)
+                Text(appState.activePreset?.name ?? "速答")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color.secondary.opacity(0.18))
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var missingKeyCard: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label("尚未配置 Key", systemImage: "key.fill")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.orange)
+            Text("可在 iPhone 端配置并自动同步，或在“设置”里手动填写。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.15))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var emptyPromptSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("点按下方语音提问，或选一句快速开始：")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .padding(.top, 2)
+
+            if let starters = appState.activePreset?.quickStarters.prefix(2) {
+                ForEach(Array(starters), id: \.self) { prompt in
+                    Button {
+                        WKInterfaceDevice.current().play(.click)
+                        appState.sendMessage(prompt)
+                    } label: {
+                        Text(prompt)
+                            .font(.caption2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .lineLimit(2)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
+    }
+
+    private var actionControls: some View {
+        VStack(spacing: 6) {
+            if appState.isStreaming {
+                Button(role: .destructive) {
+                    appState.stopStreaming()
+                    WKInterfaceDevice.current().play(.stop)
+                } label: {
+                    Label("停止生成", systemImage: "stop.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+            } else {
+                TextFieldLink(prompt: Text("语音提问或输入内容")) {
+                    Label("语音 / 提问", systemImage: "mic.fill")
+                        .frame(maxWidth: .infinity)
+                } onSubmit: { text in
+                    WKInterfaceDevice.current().play(.click)
+                    appState.sendMessage(text)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.accentColor)
+            }
+
+            if !appState.currentMessages.isEmpty && !appState.isStreaming {
+                HStack(spacing: 6) {
+                    Button {
+                        speaker.stop()
+                        appState.startNewSession()
+                    } label: {
+                        Image(systemName: "plus.bubble")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+
+                    if let lastAssistant = appState.currentMessages.last(where: { $0.role == .assistant && !$0.content.isEmpty }) {
+                        Button {
+                            if speaker.isSpeaking {
+                                speaker.stop()
+                            } else {
+                                speaker.speak(lastAssistant.content)
+                            }
+                        } label: {
+                            Image(systemName: speaker.isSpeaking ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+        }
+        .padding(.top, 4)
+    }
+}
+
+private struct WatchMessageBubble: View {
+    let message: ChatMessage
+    let isStreaming: Bool
+    let onSpeak: () -> Void
+    let onRetry: (() -> Void)?
+
+    @State private var showReasoning = false
+
+    var body: some View {
+        VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 4) {
+            if let reasoning = message.reasoning, !reasoning.isEmpty {
+                DisclosureGroup("思考", isExpanded: $showReasoning) {
+                    Text(reasoning)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+
+            Group {
+                if message.content.isEmpty && isStreaming {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                        Text("思考中…")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text(message.content)
+                        .font(.footnote)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: message.role == .user ? .trailing : .leading)
+            .foregroundStyle(textColor)
+            .background(backgroundColor)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+
+            if message.role == .assistant && !isStreaming && !message.content.isEmpty {
+                HStack(spacing: 10) {
+                    Button(action: onSpeak) {
+                        Image(systemName: "speaker.wave.2")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+
+                    if let onRetry {
+                        Button(action: onRetry) {
+                            Label("重试", systemImage: "arrow.clockwise")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.orange)
+                    }
+                }
+                .padding(.horizontal, 4)
+            }
+        }
+    }
+
+    private var textColor: Color {
+        if message.role == .user { return .white }
+        if message.isError { return .red }
+        return .primary
+    }
+
+    private var backgroundColor: Color {
+        if message.role == .user { return .accentColor }
+        if message.isError { return Color.red.opacity(0.2) }
+        return Color.secondary.opacity(0.22)
+    }
+}
