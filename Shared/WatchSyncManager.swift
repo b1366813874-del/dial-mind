@@ -20,8 +20,7 @@ final class WatchSyncManager: NSObject {
     @ObservationIgnored
     var onReceiveEnvelope: ((SyncEnvelope) -> Void)?
 
-    @ObservationIgnored
-    private let payloadKey = "dialmind_sync_envelope_v1"
+    private static let payloadKey = "dialmind_sync_envelope_v1"
 
     @ObservationIgnored
     private var session: WCSession?
@@ -41,7 +40,7 @@ final class WatchSyncManager: NSObject {
             return
         }
         #if os(iOS)
-        refreshStatus(from: session)
+        refreshStatus()
         guard session.isPaired else {
             lastSyncError = "当前未配对 Apple Watch。"
             return
@@ -50,12 +49,13 @@ final class WatchSyncManager: NSObject {
 
         do {
             let data = try SyncCodec.encode(envelope)
-            let dict: [String: Any] = [payloadKey: data]
+            let dict: [String: Any] = [Self.payloadKey: data]
             try session.updateApplicationContext(dict)
             if session.isReachable {
                 session.sendMessage(dict, replyHandler: nil) { [weak self] error in
+                    let errMessage = error.localizedDescription
                     Task { @MainActor in
-                        self?.lastSyncError = error.localizedDescription
+                        self?.lastSyncError = errMessage
                     }
                 }
             }
@@ -66,7 +66,8 @@ final class WatchSyncManager: NSObject {
         }
     }
 
-    private func refreshStatus(from session: WCSession) {
+    private func refreshStatus() {
+        guard let session else { return }
         isActivated = (session.activationState == .activated)
         isReachable = session.isReachable
         #if os(iOS)
@@ -75,8 +76,7 @@ final class WatchSyncManager: NSObject {
         #endif
     }
 
-    private func handleIncoming(dictionary: [String: Any]) {
-        guard let data = dictionary[payloadKey] as? Data else { return }
+    private func handleIncoming(data: Data) {
         do {
             let envelope = try SyncCodec.decode(data)
             lastSyncDate = Date()
@@ -95,55 +95,55 @@ extension WatchSyncManager: WCSessionDelegate {
         error: Error?
     ) {
         let errMessage = error?.localizedDescription
+        let receivedData = session.receivedApplicationContext[Self.payloadKey] as? Data
         Task { @MainActor in
-            self.refreshStatus(from: session)
+            self.refreshStatus()
             if let errMessage {
                 self.lastSyncError = errMessage
             }
-            let received = session.receivedApplicationContext
-            if !received.isEmpty {
-                self.handleIncoming(dictionary: received)
+            if let receivedData {
+                self.handleIncoming(data: receivedData)
             }
         }
     }
 
     nonisolated func sessionReachabilityDidChange(_ session: WCSession) {
         Task { @MainActor in
-            self.refreshStatus(from: session)
+            self.refreshStatus()
         }
     }
 
     nonisolated func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
-        nonisolated(unsafe) let box = applicationContext
+        guard let data = applicationContext[Self.payloadKey] as? Data else { return }
         Task { @MainActor in
-            self.handleIncoming(dictionary: box)
+            self.handleIncoming(data: data)
         }
     }
 
     nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
-        nonisolated(unsafe) let box = message
+        guard let data = message[Self.payloadKey] as? Data else { return }
         Task { @MainActor in
-            self.handleIncoming(dictionary: box)
+            self.handleIncoming(data: data)
         }
     }
 
     #if os(iOS)
     nonisolated func sessionDidBecomeInactive(_ session: WCSession) {
         Task { @MainActor in
-            self.refreshStatus(from: session)
+            self.refreshStatus()
         }
     }
 
     nonisolated func sessionDidDeactivate(_ session: WCSession) {
         session.activate()
         Task { @MainActor in
-            self.refreshStatus(from: session)
+            self.refreshStatus()
         }
     }
 
     nonisolated func sessionWatchStateDidChange(_ session: WCSession) {
         Task { @MainActor in
-            self.refreshStatus(from: session)
+            self.refreshStatus()
         }
     }
     #endif

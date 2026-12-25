@@ -322,20 +322,11 @@ final class AppState {
 
     func retryLastMessage() {
         guard let sessionIdx = sessions.firstIndex(where: { $0.id == activeSessionID }),
-              let lastUser = sessions[sessionIdx].messages.last(where: { $0.role == .user }) else {
+              let lastUserIdx = sessions[sessionIdx].messages.lastIndex(where: { $0.role == .user }) else {
             return
         }
-        let prompt = lastUser.content
-        if let lastAssistantIdx = sessions[sessionIdx].messages.lastIndex(where: { $0.id != lastUser.id }) {
-            let lastUserIdx = sessions[sessionIdx].messages.lastIndex(where: { $0.id == lastUser.id }) ?? 0
-            if lastAssistantIdx > lastUserIdx {
-                sessions[sessionIdx].messages.removeSubrange(lastUserIdx..<sessions[sessionIdx].messages.count)
-            } else {
-                sessions[sessionIdx].messages.removeSubrange(lastUserIdx..<sessions[sessionIdx].messages.count)
-            }
-        } else {
-            sessions[sessionIdx].messages.removeAll { $0.id == lastUser.id }
-        }
+        let prompt = sessions[sessionIdx].messages[lastUserIdx].content
+        sessions[sessionIdx].messages.removeSubrange(lastUserIdx..<sessions[sessionIdx].messages.count)
         persist()
         sendMessage(prompt)
     }

@@ -206,14 +206,34 @@ private struct WatchMessageBubble: View {
     var body: some View {
         VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 4) {
             if let reasoning = message.reasoning, !reasoning.isEmpty {
-                DisclosureGroup("思考", isExpanded: $showReasoning) {
-                    Text(reasoning)
-                        .font(.caption2)
+                VStack(alignment: .leading, spacing: 4) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            showReasoning.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: showReasoning ? "chevron.down" : "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                            Text("思考")
+                                .font(.caption2.weight(.medium))
+                            Spacer(minLength: 0)
+                        }
                         .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+
+                    if showReasoning {
+                        Text(reasoning)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.secondary.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
             Group {
