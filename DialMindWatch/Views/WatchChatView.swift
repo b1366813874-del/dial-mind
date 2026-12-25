@@ -6,57 +6,101 @@ struct WatchChatView: View {
     @Environment(AppState.self) private var appState
     @Environment(SpeechSpeaker.self) private var speaker
 
-    @State private var isNearBottom = true
+    @State private var isAutoScrollEnabled = true
+    @State private var lastScrollOffset: CGFloat = 0
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    activeHeaderPill
+        GeometryReader { outer in
+            let viewportHeight = outer.size.height
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        activeHeaderPill
 
-                    if let banner = appState.statusBanner {
-                        statusBannerCard(banner)
+                        if let banner = appState.statusBanner {
+                            statusBannerCard(banner)
+                        }
+
+                        if !appState.activeAPIKeyConfigured {
+                            missingKeyCard
+                        }
+
+                        if appState.currentMessages.isEmpty {
+                            emptyPromptSection
+                        } else {
+                            ForEach(appState.currentMessages) { message in
+                                WatchMessageBubble(
+                                    message: message,
+                                    isStreaming: appState.isStreaming && message.id == appState.currentMessages.last?.id,
+                                    isSpeaking: speaker.isSpeaking && speaker.speakingMessageID == message.id,
+                                    onSpeak: {
+                                        speaker.toggleSpeak(message.content, messageID: message.id)
+                                    },
+                                    onRetry: message.isError ? {
+                                        appState.retryLastMessage()
+                                    } : nil
+                                )
+                                .id(message.id)
+                            }
+                        }
+
+                        actionControls
+                            .id("bottom")
                     }
-
-                    if !appState.activeAPIKeyConfigured {
-                        missingKeyCard
-                    }
-
-                    if appState.currentMessages.isEmpty {
-                        emptyPromptSection
-                    } else {
-                        ForEach(appState.currentMessages) { message in
-                            WatchMessageBubble(
-                                message: message,
-                                isStreaming: appState.isStreaming && message.id == appState.currentMessages.last?.id,
-                                isSpeaking: speaker.isSpeaking && speaker.speakingMessageID == message.id,
-                                onSpeak: {
-                                    speaker.toggleSpeak(message.content, messageID: message.id)
-                                },
-                                onRetry: message.isError ? {
-                                    appState.retryLastMessage()
-                                } : nil
+                    .padding(.horizontal, 4)
+                    .padding(.bottom, 12)
+                    .background(
+                        GeometryReader { geo in
+                            let frame = geo.frame(in: .named("watchChatScroll"))
+                            Color.clear.preference(
+                                key: ScrollMetricsPreferenceKey.self,
+                                value: ScrollMetrics(minY: frame.minY, maxY: frame.maxY)
                             )
-                            .id(message.id)
+                        }
+                    )
+                }
+                .coordinateSpace(name: "watchChatScroll")
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 6)
+                        .onChanged { value in
+                            if value.translation.height > 8 && isAutoScrollEnabled {
+                                isAutoScrollEnabled = false
+                            }
+                        }
+                )
+                .onPreferenceChange(ScrollMetricsPreferenceKey.self) { metrics in
+                    let scrollOffset = -metrics.minY
+                    let distanceFromBottom = metrics.maxY - viewportHeight
+                    if distanceFromBottom <= 28 {
+                        if !isAutoScrollEnabled {
+                            isAutoScrollEnabled = true
+                        }
+                    } else if scrollOffset < lastScrollOffset - 4 {
+                        if isAutoScrollEnabled {
+                            isAutoScrollEnabled = false
                         }
                     }
-
-                    actionControls
-                        .id("bottom")
-                        .onAppear { isNearBottom = true }
-                        .onDisappear { isNearBottom = false }
+                    lastScrollOffset = scrollOffset
                 }
-                .padding(.horizontal, 4)
-                .padding(.bottom, 12)
-            }
-            .onChange(of: appState.currentMessages.last?.content) {
-                if isNearBottom {
+                .onChange(of: appState.activeSessionID) {
+                    isAutoScrollEnabled = true
+                    lastScrollOffset = 0
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
-            }
-            .onChange(of: appState.currentMessages.count) {
-                if isNearBottom {
-                    proxy.scrollTo("bottom", anchor: .bottom)
+                .onChange(of: appState.currentMessages.last?.content) {
+                    if isAutoScrollEnabled {
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
+                }
+                .onChange(of: appState.currentMessages.last?.reasoning) {
+                    if isAutoScrollEnabled {
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
+                }
+                .onChange(of: appState.currentMessages.count) {
+                    if isAutoScrollEnabled {
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
                 }
             }
         }
@@ -156,7 +200,8 @@ struct WatchChatView: View {
                 ForEach(Array(starters), id: \.self) { prompt in
                     Button {
                         WKInterfaceDevice.current().play(.click)
-                        isNearBottom = true
+                        isAutoScrollEnabled = true
+                        lastScrollOffset = 0
                         appState.sendMessage(prompt)
                     } label: {
                         Text(prompt)
@@ -188,7 +233,8 @@ struct WatchChatView: View {
                         .frame(maxWidth: .infinity)
                 } onSubmit: { text in
                     WKInterfaceDevice.current().play(.click)
-                    isNearBottom = true
+                    isAutoScrollEnabled = true
+                    lastScrollOffset = 0
                     appState.sendMessage(text)
                 }
                 .buttonStyle(.borderedProminent)

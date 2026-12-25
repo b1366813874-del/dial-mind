@@ -277,8 +277,7 @@ struct IOSProfileEditorView: View {
                 Section {
                     Button("设为当前激活配置") {
                         syncHeadersIntoDraft()
-                        appState.upsertProfile(draft, apiKey: apiKey)
-                        appState.selectProfile(draft.id)
+                        appState.upsertProfile(draft, apiKey: apiKey, activate: true)
                         dismiss()
                     }
                     .disabled(draft.name.trimmingCharacters(in: .whitespaces).isEmpty)

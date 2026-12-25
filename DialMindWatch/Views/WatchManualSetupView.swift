@@ -89,8 +89,7 @@ struct WatchManualSetupView: View {
                         streamingEnabled: editingProfile?.streamingEnabled ?? true,
                         customHeaders: editingProfile?.customHeaders ?? [:]
                     )
-                    appState.upsertProfile(profile, apiKey: apiKey)
-                    appState.selectProfile(profile.id)
+                    appState.upsertProfile(profile, apiKey: apiKey, activate: true)
                     WKInterfaceDevice.current().play(.success)
                     dismiss()
                 }

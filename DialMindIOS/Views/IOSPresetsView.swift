@@ -146,8 +146,7 @@ private struct IOSPresetEditorView: View {
                 Section {
                     Button("设为当前默认预设") {
                         commitPendingStarter()
-                        appState.upsertPreset(draft)
-                        appState.selectPreset(draft.id)
+                        appState.upsertPreset(draft, activate: true)
                         dismiss()
                     }
                 }

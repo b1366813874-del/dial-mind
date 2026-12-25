@@ -19,7 +19,7 @@ final class WatchSyncManager: NSObject {
     #endif
 
     @ObservationIgnored
-    private var onReceiveEnvelope: ((SyncEnvelope) -> Void)?
+    private var onReceiveEnvelope: ((SyncEnvelope) -> Bool)?
 
     @ObservationIgnored
     private var pendingEnvelope: SyncEnvelope?
@@ -40,13 +40,16 @@ final class WatchSyncManager: NSObject {
 
     /// Registers the envelope consumer, immediately replays any cached envelope, and checks
     /// `receivedApplicationContext` so early WCSession activation never drops initial config.
-    func setReceiveHandler(_ handler: @escaping (SyncEnvelope) -> Void) {
+    func setReceiveHandler(_ handler: @escaping (SyncEnvelope) -> Bool) {
         self.onReceiveEnvelope = handler
 
         if let pending = pendingEnvelope {
             pendingEnvelope = nil
-            lastSyncNote = nil
-            handler(pending)
+            if handler(pending) {
+                lastSyncDate = Date()
+                lastSyncError = nil
+                lastSyncNote = nil
+            }
         }
 
         if let data = session?.receivedApplicationContext[Self.payloadKey] as? Data {
@@ -102,11 +105,12 @@ final class WatchSyncManager: NSObject {
     private func handleIncoming(data: Data) {
         do {
             let envelope = try SyncCodec.decode(data)
-            lastSyncDate = Date()
             lastSyncError = nil
-            lastSyncNote = nil
             if let onReceiveEnvelope {
-                onReceiveEnvelope(envelope)
+                if onReceiveEnvelope(envelope) {
+                    lastSyncDate = Date()
+                    lastSyncNote = nil
+                }
             } else if SyncCodec.shouldApply(incoming: envelope, currentUpdatedAt: pendingEnvelope?.updatedAt) {
                 pendingEnvelope = envelope
             }

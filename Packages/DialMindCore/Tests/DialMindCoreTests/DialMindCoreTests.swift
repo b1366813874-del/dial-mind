@@ -361,16 +361,17 @@ final class DialMindCoreTests: XCTestCase {
         XCTAssertEqual(full.content, "最终答案")
     }
 
-    func testOpenAIThinkTagSplittingNonStreamingInlineSSEAndCrossChunk() throws {
+    func testOpenAIThinkTagSplittingNonStreamingRawSSEAndCrossChunk() throws {
         let body = Data(#"{"choices":[{"message":{"content":"<think>先分析一下</think>\n\n最终回答"}}]}"#.utf8)
         let full = try StreamChunkDecoder.decodeNonStreamingResponse(body, protocolKind: .openAICompatible)
         XCTAssertEqual(full.reasoning, "先分析一下")
         XCTAssertEqual(full.content, "最终回答")
 
+        // Streaming SSE payloads stay untouched; APIClient feeds them into a stateful ThinkTagSplitter.
         let inlineSSE = #"{"choices":[{"delta":{"content":"<THINK>单块思考</THINK>\n正文"}}]}"#
         let inlineDelta = StreamChunkDecoder.decodeSSEPayload(inlineSSE, protocolKind: .openAICompatible)
-        XCTAssertEqual(inlineDelta?.reasoning, "单块思考")
-        XCTAssertEqual(inlineDelta?.content, "正文")
+        XCTAssertEqual(inlineDelta?.reasoning, "")
+        XCTAssertEqual(inlineDelta?.content, "<THINK>单块思考</THINK>\n正文")
 
         var splitter = ThinkTagSplitter()
         let chunks = ["<th", "ink>跨块", "推理内容</th", "ink>\n\n你好", "世界"]
@@ -386,6 +387,25 @@ final class DialMindCoreTests: XCTestCase {
         totalReasoning += tail.reasoning
         XCTAssertEqual(totalReasoning, "跨块推理内容")
         XCTAssertEqual(totalContent, "你好世界")
+
+        var multiBlockSplitter = ThinkTagSplitter()
+        let multiChunks = [
+            "<think>第一段",
+            "补充</think>\n中间正文\n<think>第二段",
+            "收尾</think>\n最终正文"
+        ]
+        var multiContent = ""
+        var multiReasoning = ""
+        for chunk in multiChunks {
+            let out = multiBlockSplitter.feed(chunk)
+            multiContent += out.content
+            multiReasoning += out.reasoning
+        }
+        let multiTail = multiBlockSplitter.finish()
+        multiContent += multiTail.content
+        multiReasoning += multiTail.reasoning
+        XCTAssertEqual(multiReasoning, "第一段补充第二段收尾")
+        XCTAssertEqual(multiContent, "中间正文\n\n最终正文")
     }
 
     func testGeminiMergesAdjacentRolesAndDropsLeadingAssistant() throws {

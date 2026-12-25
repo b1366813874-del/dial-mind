@@ -8,84 +8,124 @@ struct IOSChatView: View {
 
     @State private var draft = ""
     @State private var showHistory = false
-    @State private var isNearBottom = true
+    @State private var isAutoScrollEnabled = true
+    @State private var lastScrollOffset: CGFloat = 0
     @FocusState private var isComposerFocused: Bool
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if let banner = appState.statusBanner {
-                    statusBannerBar(banner)
-                }
-
                 if !appState.activeAPIKeyConfigured {
                     configWarningBanner
                 }
 
-                ScrollViewReader { proxy in
-                    ZStack(alignment: .bottomTrailing) {
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 12) {
-                                if appState.currentMessages.isEmpty {
-                                    emptyStateView
-                                } else {
-                                    ForEach(appState.currentMessages) { message in
-                                        IOSMessageBubble(
-                                            message: message,
-                                            isStreaming: appState.isStreaming && message.id == appState.currentMessages.last?.id,
-                                            isSpeaking: speaker.isSpeaking && speaker.speakingMessageID == message.id,
-                                            onCopy: {
-                                                UIPasteboard.general.string = message.content
-                                                appState.showStatusBanner("已复制到剪贴板", autoDismissSeconds: 1.8)
-                                            },
-                                            onSpeak: {
-                                                speaker.toggleSpeak(message.content, messageID: message.id)
-                                            },
-                                            onRetry: message.isError ? {
-                                                appState.retryLastMessage()
-                                            } : nil
+                GeometryReader { outer in
+                    let viewportHeight = outer.size.height
+                    ScrollViewReader { proxy in
+                        ZStack(alignment: .bottomTrailing) {
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 12) {
+                                    if appState.currentMessages.isEmpty {
+                                        emptyStateView
+                                    } else {
+                                        ForEach(appState.currentMessages) { message in
+                                            IOSMessageBubble(
+                                                message: message,
+                                                isStreaming: appState.isStreaming && message.id == appState.currentMessages.last?.id,
+                                                isSpeaking: speaker.isSpeaking && speaker.speakingMessageID == message.id,
+                                                onCopy: {
+                                                    UIPasteboard.general.string = message.content
+                                                    appState.showStatusBanner("已复制到剪贴板", autoDismissSeconds: 1.8)
+                                                },
+                                                onSpeak: {
+                                                    speaker.toggleSpeak(message.content, messageID: message.id)
+                                                },
+                                                onRetry: message.isError ? {
+                                                    appState.retryLastMessage()
+                                                } : nil
+                                            )
+                                            .id(message.id)
+                                        }
+                                    }
+                                    Color.clear
+                                        .frame(height: 1)
+                                        .id("bottom")
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+                                .background(
+                                    GeometryReader { geo in
+                                        let frame = geo.frame(in: .named("iosChatScroll"))
+                                        Color.clear.preference(
+                                            key: ScrollMetricsPreferenceKey.self,
+                                            value: ScrollMetrics(minY: frame.minY, maxY: frame.maxY)
                                         )
-                                        .id(message.id)
+                                    }
+                                )
+                            }
+                            .coordinateSpace(name: "iosChatScroll")
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 6)
+                                    .onChanged { value in
+                                        if value.translation.height > 8 && isAutoScrollEnabled {
+                                            isAutoScrollEnabled = false
+                                        }
+                                    }
+                            )
+                            .onPreferenceChange(ScrollMetricsPreferenceKey.self) { metrics in
+                                let scrollOffset = -metrics.minY
+                                let distanceFromBottom = metrics.maxY - viewportHeight
+                                if distanceFromBottom <= 36 {
+                                    if !isAutoScrollEnabled {
+                                        isAutoScrollEnabled = true
+                                    }
+                                } else if scrollOffset < lastScrollOffset - 4 {
+                                    if isAutoScrollEnabled {
+                                        isAutoScrollEnabled = false
                                     }
                                 }
-                                Color.clear
-                                    .frame(height: 1)
-                                    .id("bottom")
-                                    .onAppear { isNearBottom = true }
-                                    .onDisappear { isNearBottom = false }
+                                lastScrollOffset = scrollOffset
                             }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                        }
-                        .onChange(of: appState.currentMessages.last?.content) {
-                            if isNearBottom {
+                            .onChange(of: appState.activeSessionID) {
+                                isAutoScrollEnabled = true
+                                lastScrollOffset = 0
                                 proxy.scrollTo("bottom", anchor: .bottom)
                             }
-                        }
-                        .onChange(of: appState.currentMessages.count) {
-                            if isNearBottom {
-                                proxy.scrollTo("bottom", anchor: .bottom)
-                            }
-                        }
-
-                        if !isNearBottom && !appState.currentMessages.isEmpty {
-                            Button {
-                                isNearBottom = true
-                                withAnimation(.easeOut(duration: 0.2)) {
+                            .onChange(of: appState.currentMessages.last?.content) {
+                                if isAutoScrollEnabled {
                                     proxy.scrollTo("bottom", anchor: .bottom)
                                 }
-                            } label: {
-                                Label("回到底部", systemImage: "arrow.down")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(.ultraThinMaterial)
-                                    .clipShape(Capsule())
-                                    .shadow(radius: 3, y: 1)
                             }
-                            .buttonStyle(.plain)
-                            .padding(.trailing, 14)
-                            .padding(.bottom, 10)
+                            .onChange(of: appState.currentMessages.last?.reasoning) {
+                                if isAutoScrollEnabled {
+                                    proxy.scrollTo("bottom", anchor: .bottom)
+                                }
+                            }
+                            .onChange(of: appState.currentMessages.count) {
+                                if isAutoScrollEnabled {
+                                    proxy.scrollTo("bottom", anchor: .bottom)
+                                }
+                            }
+
+                            if !isAutoScrollEnabled && !appState.currentMessages.isEmpty {
+                                Button {
+                                    isAutoScrollEnabled = true
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        proxy.scrollTo("bottom", anchor: .bottom)
+                                    }
+                                } label: {
+                                    Label("回到底部", systemImage: "arrow.down")
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(.ultraThinMaterial)
+                                        .clipShape(Capsule())
+                                        .shadow(radius: 3, y: 1)
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.trailing, 14)
+                                .padding(.bottom, 10)
+                            }
                         }
                     }
                 }
@@ -119,29 +159,6 @@ struct IOSChatView: View {
                 IOSSessionHistorySheet()
             }
         }
-    }
-
-    private func statusBannerBar(_ message: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(.tint)
-            Text(message)
-                .font(.caption)
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-            Spacer()
-            Button {
-                appState.dismissStatusBanner()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(Color.accentColor.opacity(0.12))
     }
 
     private var configWarningBanner: some View {
@@ -284,7 +301,8 @@ struct IOSChatView: View {
         let text = draft
         draft = ""
         isComposerFocused = false
-        isNearBottom = true
+        isAutoScrollEnabled = true
+        lastScrollOffset = 0
         appState.sendMessage(text)
     }
 }

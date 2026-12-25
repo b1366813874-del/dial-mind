@@ -12,10 +12,67 @@ struct AppSnapshot: Codable, Sendable {
     var maxContextTurns: Int
     var autoSpeakReplies: Bool
     var lastSyncUpdatedAt: Date?
+    var hasInitializedDefaults: Bool
+
+    init(
+        profiles: [APIProfile],
+        activeProfileID: UUID?,
+        presets: [AssistantPreset],
+        activePresetID: UUID?,
+        sessions: [ChatSession],
+        activeSessionID: UUID?,
+        maxContextTurns: Int,
+        autoSpeakReplies: Bool,
+        lastSyncUpdatedAt: Date?,
+        hasInitializedDefaults: Bool = true
+    ) {
+        self.profiles = profiles
+        self.activeProfileID = activeProfileID
+        self.presets = presets
+        self.activePresetID = activePresetID
+        self.sessions = sessions
+        self.activeSessionID = activeSessionID
+        self.maxContextTurns = maxContextTurns
+        self.autoSpeakReplies = autoSpeakReplies
+        self.lastSyncUpdatedAt = lastSyncUpdatedAt
+        self.hasInitializedDefaults = hasInitializedDefaults
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case profiles
+        case activeProfileID
+        case presets
+        case activePresetID
+        case sessions
+        case activeSessionID
+        case maxContextTurns
+        case autoSpeakReplies
+        case lastSyncUpdatedAt
+        case hasInitializedDefaults
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        profiles = try container.decode([APIProfile].self, forKey: .profiles)
+        activeProfileID = try container.decodeIfPresent(UUID.self, forKey: .activeProfileID)
+        presets = try container.decode([AssistantPreset].self, forKey: .presets)
+        activePresetID = try container.decodeIfPresent(UUID.self, forKey: .activePresetID)
+        sessions = try container.decode([ChatSession].self, forKey: .sessions)
+        activeSessionID = try container.decodeIfPresent(UUID.self, forKey: .activeSessionID)
+        maxContextTurns = try container.decode(Int.self, forKey: .maxContextTurns)
+        autoSpeakReplies = try container.decode(Bool.self, forKey: .autoSpeakReplies)
+        lastSyncUpdatedAt = try container.decodeIfPresent(Date.self, forKey: .lastSyncUpdatedAt)
+        hasInitializedDefaults = try container.decodeIfPresent(Bool.self, forKey: .hasInitializedDefaults)
+            ?? (!profiles.isEmpty || !presets.isEmpty || lastSyncUpdatedAt != nil)
+    }
 }
 
 private actor SnapshotPersistence {
-    func save(_ snapshot: AppSnapshot, to url: URL) {
+    private var lastSavedGeneration: UInt64 = 0
+
+    func save(_ snapshot: AppSnapshot, generation: UInt64, to url: URL) {
+        guard generation > lastSavedGeneration else { return }
+        lastSavedGeneration = generation
         let encoder = SyncCodec.makeJSONEncoder()
         if let data = try? encoder.encode(snapshot) {
             try? data.write(to: url, options: .atomic)
@@ -57,6 +114,15 @@ final class AppState {
     private var streamTask: Task<Void, Never>?
 
     @ObservationIgnored
+    private var activeStreamID: UUID?
+
+    @ObservationIgnored
+    private var saveGeneration: UInt64 = 0
+
+    @ObservationIgnored
+    private var hasInitializedDefaults: Bool = false
+
+    @ObservationIgnored
     private var bannerDismissTask: Task<Void, Never>?
 
     @ObservationIgnored
@@ -71,7 +137,7 @@ final class AppState {
     func attachSyncManager(_ manager: WatchSyncManager) {
         self.syncManager = manager
         manager.setReceiveHandler { [weak self] envelope in
-            self?.applyIncomingSync(envelope)
+            self?.applyIncomingSync(envelope) ?? false
         }
     }
 
@@ -156,7 +222,7 @@ final class AppState {
 
     // MARK: - Profiles & Presets
 
-    func upsertProfile(_ profile: APIProfile, apiKey: String) {
+    func upsertProfile(_ profile: APIProfile, apiKey: String, activate: Bool = false) {
         if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
             profiles[idx] = profile
         } else {
@@ -169,8 +235,11 @@ final class AppState {
         } catch {
             showStatusBanner(error.localizedDescription, autoDismissSeconds: 5)
         }
-        if activeProfileID == nil {
+        if activate || activeProfileID == nil {
             activeProfileID = profile.id
+            if let idx = sessions.firstIndex(where: { $0.id == activeSessionID }) {
+                sessions[idx].profileID = profile.id
+            }
         }
         lastSyncUpdatedAt = nextSyncTimestamp()
         persist()
@@ -200,14 +269,17 @@ final class AppState {
         syncToWatch()
     }
 
-    func upsertPreset(_ preset: AssistantPreset) {
+    func upsertPreset(_ preset: AssistantPreset, activate: Bool = false) {
         if let idx = presets.firstIndex(where: { $0.id == preset.id }) {
             presets[idx] = preset
         } else {
             presets.append(preset)
         }
-        if activePresetID == nil {
+        if activate || activePresetID == nil {
             activePresetID = preset.id
+            if let idx = sessions.firstIndex(where: { $0.id == activeSessionID }) {
+                sessions[idx].presetID = preset.id
+            }
         }
         lastSyncUpdatedAt = nextSyncTimestamp()
         persist()
@@ -320,6 +392,8 @@ final class AppState {
         let key = apiKey(for: profile.id)
         let systemPrompt = activePreset?.systemPrompt
 
+        let streamID = UUID()
+        activeStreamID = streamID
         isStreaming = true
         streamTask = Task { [weak self] in
             guard let self else { return }
@@ -349,7 +423,7 @@ final class AppState {
                 guard flushTask == nil else { return }
                 flushTask = Task { [weak self] in
                     try? await Task.sleep(for: .milliseconds(60))
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, self?.activeStreamID == streamID else { return }
                     self?.updateAssistantMessage(
                         sessionID: sessionID,
                         messageID: assistantID,
@@ -400,8 +474,11 @@ final class AppState {
                     flushNow()
                 }
 
-                self.isStreaming = false
                 self.persist()
+                guard self.activeStreamID == streamID else { return }
+                self.activeStreamID = nil
+                self.streamTask = nil
+                self.isStreaming = false
                 self.onReplyCompleted?(assistantID, accumulatedContent)
             } catch is CancellationError {
                 flushTask?.cancel()
@@ -413,8 +490,11 @@ final class AppState {
                 } else {
                     flushNow()
                 }
-                self.isStreaming = false
                 self.persist()
+                guard self.activeStreamID == streamID else { return }
+                self.activeStreamID = nil
+                self.streamTask = nil
+                self.isStreaming = false
             } catch {
                 flushTask?.cancel()
                 flushTask = nil
@@ -426,8 +506,11 @@ final class AppState {
                     reasoning: accumulatedReasoning.isEmpty ? nil : accumulatedReasoning,
                     isError: true
                 )
-                self.isStreaming = false
                 self.persist()
+                guard self.activeStreamID == streamID else { return }
+                self.activeStreamID = nil
+                self.streamTask = nil
+                self.isStreaming = false
                 self.onReplyError?(message)
             }
         }
@@ -445,6 +528,7 @@ final class AppState {
     }
 
     func stopStreaming() {
+        activeStreamID = nil
         streamTask?.cancel()
         streamTask = nil
         isStreaming = false
@@ -475,9 +559,10 @@ final class AppState {
         syncManager?.sendEnvelope(buildSyncEnvelope())
     }
 
-    func applyIncomingSync(_ envelope: SyncEnvelope) {
+    @discardableResult
+    func applyIncomingSync(_ envelope: SyncEnvelope) -> Bool {
         guard SyncCodec.shouldApply(incoming: envelope, currentUpdatedAt: lastSyncUpdatedAt) else {
-            return
+            return false
         }
 
         let oldIDs = Set(profiles.map(\.id))
@@ -518,22 +603,32 @@ final class AppState {
         self.maxContextTurns = max(1, min(20, envelope.maxContextTurns))
         self.autoSpeakReplies = envelope.autoSpeakReplies
         self.lastSyncUpdatedAt = envelope.updatedAt
+        self.hasInitializedDefaults = true
         persist()
         showStatusBanner("已接收最新同步配置（\(profiles.count) 个 API）")
+        return true
     }
 
     // MARK: - Persistence
 
     private func ensureDefaults() {
-        if profiles.isEmpty {
-            profiles = APIProfile.defaultProfiles()
+        if !hasInitializedDefaults {
+            if profiles.isEmpty {
+                profiles = APIProfile.defaultProfiles()
+            }
+            if presets.isEmpty {
+                presets = AssistantPreset.defaultPresets()
+            }
+            hasInitializedDefaults = true
+        }
+
+        if let id = activeProfileID, !profiles.contains(where: { $0.id == id }) {
             activeProfileID = profiles.first?.id
         } else if activeProfileID == nil {
             activeProfileID = profiles.first?.id
         }
 
-        if presets.isEmpty {
-            presets = AssistantPreset.defaultPresets()
+        if let id = activePresetID, !presets.contains(where: { $0.id == id }) {
             activePresetID = presets.first?.id
         } else if activePresetID == nil {
             activePresetID = presets.first?.id
@@ -621,10 +716,13 @@ final class AppState {
         self.maxContextTurns = snapshot.maxContextTurns
         self.autoSpeakReplies = snapshot.autoSpeakReplies
         self.lastSyncUpdatedAt = snapshot.lastSyncUpdatedAt
+        self.hasInitializedDefaults = snapshot.hasInitializedDefaults
     }
 
     private func persist() {
         guard let url = stateFileURL() else { return }
+        saveGeneration &+= 1
+        let generation = saveGeneration
         let snapshot = AppSnapshot(
             profiles: profiles,
             activeProfileID: activeProfileID,
@@ -634,11 +732,12 @@ final class AppState {
             activeSessionID: activeSessionID,
             maxContextTurns: maxContextTurns,
             autoSpeakReplies: autoSpeakReplies,
-            lastSyncUpdatedAt: lastSyncUpdatedAt
+            lastSyncUpdatedAt: lastSyncUpdatedAt,
+            hasInitializedDefaults: hasInitializedDefaults
         )
         let persistence = self.persistence
         Task.detached(priority: .utility) {
-            await persistence.save(snapshot, to: url)
+            await persistence.save(snapshot, generation: generation, to: url)
         }
     }
 }

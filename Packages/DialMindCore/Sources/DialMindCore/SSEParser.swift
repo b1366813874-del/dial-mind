@@ -211,16 +211,8 @@ public enum StreamChunkDecoder {
                 return nil
             }
             let deltaDict = first["delta"] as? [String: Any]
-            var content = (deltaDict?["content"] as? String) ?? ""
-            var reasoning = (deltaDict?["reasoning_content"] as? String) ?? ""
-
-            if content.range(of: "<think>", options: .caseInsensitive) != nil,
-               content.range(of: "</think>", options: .caseInsensitive) != nil {
-                let split = ThinkTagSplitter.splitComplete(content)
-                content = split.content
-                reasoning = combineReasoning(reasoning, split.reasoning)
-            }
-
+            let content = (deltaDict?["content"] as? String) ?? ""
+            let reasoning = (deltaDict?["reasoning_content"] as? String) ?? ""
             let hasFinishReason = first["finish_reason"] != nil && !(first["finish_reason"] is NSNull)
             let result = StreamDelta(content: content, reasoning: reasoning, isDone: hasFinishReason)
             return result.isEmpty ? nil : result
