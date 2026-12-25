@@ -1,0 +1,98 @@
+name: Release Unsigned IPA
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing or new release tag to attach IPA (e.g. v1.0.0); leave blank to only upload workflow artifact'
+        required: false
+        type: string
+        default: ''
+      runner:
+        description: 'macOS runner pool'
+        required: false
+        type: choice
+        default: 'macos-26'
+        options:
+          - macos-26
+          - macos-26-intel
+          - macos-15
+          - macos-15-intel
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    name: Build Unsigned IPA (${{ inputs.runner || 'macos-26' }})
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version and SDKs
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Run DialMindCore unit tests
+        run: swift test --package-path Packages/DialMindCore
+
+      - name: Archive unsigned Release IPA build
+        run: |
+          xcodebuild archive \
+            -project DialMind.xcodeproj \
+            -scheme DialMind \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/DialMind.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            ENABLE_DEBUG_DYLIB=NO
+
+      - name: Verify embedded bundles and package unsigned IPA
+        run: |
+          APP_PATH="build/DialMind.xcarchive/Products/Applications/DialMind.app"
+          test -d "$APP_PATH"
+          test -d "$APP_PATH/Watch/DialMindWatch.app"
+          test -d "$APP_PATH/Watch/DialMindWatch.app/PlugIns/DialMindWatchWidget.appex"
+          rm -rf build/Payload dist
+          mkdir -p build/Payload dist
+          cp -R "$APP_PATH" build/Payload/DialMind.app
+          (cd build && zip -qr ../dist/DialMind-unsigned.ipa Payload)
+          (cd dist && shasum -a 256 DialMind-unsigned.ipa > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload IPA workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DialMind-unsigned-ipa
+          path: dist/*
+          retention-days: 90
+
+      - name: Attach IPA to GitHub Release
+        if: github.ref_type == 'tag' || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/DialMind-unsigned.ipa dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/DialMind-unsigned.ipa dist/SHA256SUMS.txt \
+              --title "DialMind $RELEASE_TAG" \
+              --generate-notes
+          fi
